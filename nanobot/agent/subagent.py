@@ -80,6 +80,20 @@ def _matches_any(value: str, patterns: Collection[str]) -> bool:
     return any(fnmatchcase(value, pattern) for pattern in patterns)
 
 
+def _configured_server_name(tool: MCPToolWrapper) -> str:
+    """Name a wrapper's server the way profile selectors reference it.
+
+    Profiles select servers by their ``mcpServers`` config key, which is what the
+    wrapper records on its connection. ``server_info.name`` is the remote's
+    self-reported name (e.g. ``kiwi`` for the ``kiwi-hopfen`` entry) and must not
+    be used for matching.
+    """
+    configured = getattr(tool, "_server_name", None)
+    if isinstance(configured, str) and configured:
+        return configured
+    return tool.server_info.name
+
+
 @dataclass(frozen=True, slots=True)
 class _ProfileSpec:
     """Immutable execution view of one configured subagent profile."""
@@ -653,7 +667,7 @@ class SubagentManager:
             tool = source.get(name)
             if not isinstance(tool, MCPToolWrapper):
                 continue
-            server = tool.server_info.name
+            server = _configured_server_name(tool)
             if _matches_any(server, profile.mcp_servers):
                 registry.register(tool)
                 matched.add(server)

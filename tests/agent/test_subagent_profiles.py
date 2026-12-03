@@ -53,7 +53,7 @@ def _text_content(text: str) -> mcp_types.TextContent:
     return mcp_types.TextContent(type="text", text=text)
 
 
-def _mcp_wrapper(server: str, tool: str, session=None) -> MCPToolWrapper:
+def _mcp_wrapper(server: str, tool: str, session=None, *, remote_name: str | None = None) -> MCPToolWrapper:
     tool_def = SimpleNamespace(
         name=tool,
         description=f"{server} {tool}",
@@ -63,7 +63,8 @@ def _mcp_wrapper(server: str, tool: str, session=None) -> MCPToolWrapper:
         session if session is not None else SimpleNamespace(),
         server,
         tool_def,
-        server_info=MCPServerInfo(server),
+        # MCP servers report their own name, which need not match the config key.
+        server_info=MCPServerInfo(remote_name or f"{server}-remote"),
     )
 
 
@@ -108,7 +109,24 @@ def test_profile_exposes_only_named_mcp_servers(tmp_path):
     assert "tool_search" in tools.tool_names
     assert "call_tool" in tools.tool_names
     directory = {info.name for info in tools.server_directory()}
-    assert directory == {"home-assistant"}
+    assert directory == {"home-assistant-remote"}
+
+
+def test_profile_mcp_matching_uses_config_key_not_remote_server_name(tmp_path):
+    # Both entries report the same remote name, so only the config key can tell them apart.
+    registry = ToolRegistry()
+    registry.register(_mcp_wrapper("kiwi-hopfen", "search", remote_name="kiwi"))
+    registry.register(_mcp_wrapper("kiwi-team", "search", remote_name="kiwi"))
+    manager = _manager(
+        tmp_path,
+        profiles={"assistant": SubagentProfile()},
+        mcp_registry=registry,
+    )
+
+    attached = ToolRegistry()
+    manager._attach_mcp_tools(attached, _spec(tmp_path, mcp_servers=["kiwi-hopfen"]))
+
+    assert set(attached.tool_names) == {"mcp_kiwi-hopfen_search"}
 
 
 def test_profile_mcp_servers_accept_wildcards(tmp_path):
@@ -121,7 +139,7 @@ def test_profile_mcp_servers_accept_wildcards(tmp_path):
     tools = manager._build_tools(profile=_spec(tmp_path, mcp_servers=["*"], tools=["read_file"]))
 
     directory = {info.name for info in tools.server_directory()}
-    assert directory == {"home-assistant", "kiwi"}
+    assert directory == {"home-assistant-remote", "kiwi-remote"}
     assert "read_file" in tools.tool_names
 
 
