@@ -350,6 +350,9 @@ class AgentLoop:
             consolidator=self.consolidator,
             session_manager=self.sessions,
             exec_session_manager=self._exec_session_manager,
+            profiles=settings.subagent_profiles,
+            mcp_registry=tool_registry,
+            profile_runtime_resolver=self.runtime_resolver.resolve_preset,
         )
         self._running = False
         self._runtime_context_providers: list[RuntimeContextProvider] = []

@@ -36,6 +36,7 @@ class SubagentStatus:
     error: str | None = None
     origin_message_id: str | None = None
     origin_turn_id: str | None = None
+    profile: str | None = None
     created_at: float = field(default_factory=time.time)
     completed_at: float | None = None
     revision: int = 0
@@ -52,6 +53,7 @@ class SubagentStatus:
             "completed_at": self.completed_at,
             "label": self.label,
             "task_description": self.task_description,
+            "profile": self.profile,
             "state": self.state,
             "phase": self.phase,
             "elapsed_seconds": round(max(0.0, end - self.started_at), 1),

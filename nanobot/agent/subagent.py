@@ -8,6 +8,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
@@ -31,6 +32,7 @@ from nanobot.agent.tools.context import (
 from nanobot.agent.tools.exec_session import ExecSessionManager
 from nanobot.agent.tools.file_state import FileStates
 from nanobot.agent.tools.loader import ToolLoader
+from nanobot.agent.tools.mcp import MCPToolWrapper
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.agent.tools.tool_search import mcp_server_directory, tool_view
 from nanobot.agent.turn_hooks import AgentTurnHookSpec, build_agent_turn_hook
@@ -39,7 +41,7 @@ from nanobot.bus.queue import MessageBus
 from nanobot.bus.runtime_events import RuntimeEventContext, SubagentTaskChanged
 from nanobot.config.live_settings import SettingsSnapshot, SettingsStore
 from nanobot.config.network import NetworkConfig
-from nanobot.config.schema import AgentDefaults, ToolsConfig
+from nanobot.config.schema import AgentDefaults, SubagentProfile, ToolsConfig
 from nanobot.context_sources import without_source_capture
 from nanobot.events import AgentEvent, EventSink
 from nanobot.llm_usage.context import LLMUsageSource, current_llm_usage_source
@@ -73,6 +75,23 @@ class SubagentControlError(ValueError):
     """A task control request violates ownership or admission rules."""
 
 
+def _matches_any(value: str, patterns: Collection[str]) -> bool:
+    """Match a tool or server name against exact names and fnmatch patterns."""
+    return any(fnmatchcase(value, pattern) for pattern in patterns)
+
+
+@dataclass(frozen=True, slots=True)
+class _ProfileSpec:
+    """Immutable execution view of one configured subagent profile."""
+
+    name: str
+    tools: tuple[str, ...] = ()
+    mcp_servers: tuple[str, ...] = ()
+    model_preset: str | None = None
+    max_iterations: int | None = None
+    system_suffix: str = ""
+
+
 class SubagentMessageReceipt(TypedDict):
     task_id: str
     message_id: str
@@ -100,6 +119,7 @@ class _SubagentTask:
     settings: SettingsSnapshot
     tools_config: ToolsConfig
     origin: _SubagentOrigin
+    profile: _ProfileSpec | None = None
     origin_message_id: str | None = None
     workspace_scope: WorkspaceScope | None = None
     announce: bool = True
@@ -233,6 +253,9 @@ class SubagentManager:
         network_config: NetworkConfig | None = None,
         session_manager: SessionManager | None = None,
         exec_session_manager: ExecSessionManager | None = None,
+        profiles: Mapping[str, SubagentProfile] | None = None,
+        mcp_registry: ToolRegistry | None = None,
+        profile_runtime_resolver: Callable[[str], LLMRuntime] | None = None,
     ):
         if cast(object, consolidator) is None:
             raise TypeError("SubagentManager requires a consolidator")
@@ -280,6 +303,9 @@ class SubagentManager:
             else defaults.max_concurrent_subagents
         )
         self.consolidator = consolidator
+        self._profiles = dict(profiles or {})
+        self._mcp_registry = mcp_registry
+        self._profile_runtime_resolver = profile_runtime_resolver
         self._run_slots = asyncio.Semaphore(self.max_concurrent_subagents)
         self.runner = AgentRunner()
         self._owns_exec_session_manager = exec_session_manager is None
@@ -570,11 +596,94 @@ class SubagentManager:
             update={"restrict_to_workspace": self.restrict_to_workspace},
         )
 
+    def profile_catalog(self) -> tuple[tuple[str, str], ...]:
+        """Describe configured profiles for the subagent tool's own description."""
+        return tuple(
+            (name, profile.description.strip())
+            for name, profile in sorted(self._profiles.items())
+        )
+
+    def _resolve_profile(self, name: str) -> _ProfileSpec:
+        try:
+            configured = self._profiles[name]
+        except KeyError:
+            available = ", ".join(sorted(self._profiles)) or "none configured"
+            raise SubagentControlError(
+                f"unknown subagent profile '{name}' (available: {available})",
+            ) from None
+        return _ProfileSpec(
+            name=name,
+            tools=tuple(configured.tools),
+            mcp_servers=tuple(configured.mcp_servers),
+            model_preset=configured.model_preset,
+            max_iterations=configured.max_iterations,
+            system_suffix=configured.system_suffix,
+        )
+
+    def _profile_runtime(self, profile: _ProfileSpec) -> LLMRuntime:
+        preset = profile.model_preset
+        assert preset is not None  # guarded by the caller
+        if self._profile_runtime_resolver is None:
+            raise SubagentControlError(
+                f"subagent profile '{profile.name}' sets model_preset, "
+                "but this host cannot resolve presets",
+            )
+        try:
+            return self._profile_runtime_resolver(preset)
+        except KeyError:
+            raise SubagentControlError(
+                f"subagent profile '{profile.name}' references unknown model preset '{preset}'",
+            ) from None
+
+    def _attach_mcp_tools(
+        self,
+        registry: ToolRegistry,
+        profile: _ProfileSpec | None,
+    ) -> None:
+        """Share live MCP wrappers for the servers a profile names.
+
+        The wrappers own the provider connection, so registering the same instance
+        in a child registry keeps one connection per server.
+        """
+        source = self._mcp_registry
+        if source is None or profile is None or not profile.mcp_servers:
+            return
+        matched: set[str] = set()
+        for name in source.tool_names:
+            tool = source.get(name)
+            if not isinstance(tool, MCPToolWrapper):
+                continue
+            server = tool.server_info.name
+            if _matches_any(server, profile.mcp_servers):
+                registry.register(tool)
+                matched.add(server)
+        for selector in profile.mcp_servers:
+            if selector in matched or any(ch in selector for ch in "*?["):
+                continue
+            logger.warning(
+                "Subagent profile '{}' names unconfigured MCP server '{}'",
+                profile.name, selector,
+            )
+
+    @staticmethod
+    def _profile_disabled(
+        registry: ToolRegistry,
+        profile: _ProfileSpec | None,
+    ) -> frozenset[str]:
+        """Builtin allowlist; MCP exposure stays governed by ``mcp_servers``."""
+        if profile is None or not profile.tools:
+            return frozenset()
+        return frozenset(
+            name for name in registry.tool_names
+            if not name.startswith("mcp_") and not _matches_any(name, profile.tools)
+        )
+
     def _build_tools(
         self,
         *,
         tools_config: ToolsConfig | None = None,
         exec_owner_key: Callable[[], str] | None = None,
+        profile: _ProfileSpec | None = None,
     ) -> ToolRegistry:
         root = self.workspace
         registry = ToolRegistry()
@@ -592,7 +701,8 @@ class SubagentManager:
             ),
         )
         ToolLoader().load(ctx, registry, scope="subagent")
-        return registry
+        self._attach_mcp_tools(registry, profile)
+        return tool_view(registry, disabled=self._profile_disabled(registry, profile))
 
     async def _create_task(
         self, task: str, label: str | None, origin_channel: str, origin_chat_id: str,
@@ -600,10 +710,14 @@ class SubagentManager:
         temperature: float | None, workspace_scope: WorkspaceScope | None,
         runtime: LLMRuntime | None, *, announce: bool, origin_turn_id: str | None,
         session_policy: SessionPolicy | None, session_generation: str | None = None,
+        profile_name: str | None = None,
     ) -> _SubagentTask:
         self.bus.admission.check()
+        profile = self._resolve_profile(profile_name) if profile_name else None
         if runtime is None:
             runtime = self._compat_spawn_runtime()
+        if profile is not None and profile.model_preset:
+            runtime = self._profile_runtime(profile)
         if temperature is not None:
             runtime = runtime.with_generation_overrides(temperature=temperature)
         # A failed cleanup owns admission even after its status has been evicted.
@@ -620,6 +734,7 @@ class SubagentManager:
             owner=owner,
             origin_message_id=origin_message_id,
             origin_turn_id=origin_turn_id,
+            profile=profile_name,
         )
         settings = self.settings_store.current
         tools_config = self._subagent_tools_config()
@@ -659,6 +774,7 @@ class SubagentManager:
             origin_message_id=origin_message_id,
             workspace_scope=workspace_scope,
             announce=announce,
+            profile=profile,
         )
         self._tasks[task_id] = record
         self._publish_status(status)
@@ -685,6 +801,7 @@ class SubagentManager:
         origin_turn_id: str | None = None,
         session_policy: SessionPolicy | None = None,
         session_generation: str | None = None,
+        profile: str | None = None,
     ) -> str:
         """Start background work and route its terminal result to the parent."""
         try:
@@ -692,6 +809,7 @@ class SubagentManager:
                 task, label, origin_channel, origin_chat_id, session_key,
                 origin_message_id, temperature, workspace_scope, runtime, announce=True, origin_turn_id=origin_turn_id,
                 session_policy=session_policy, session_generation=session_generation,
+                profile_name=profile,
             )
         except SubagentControlError as exc:
             return ToolResult.error(f"Error: {exc}")
@@ -714,6 +832,7 @@ class SubagentManager:
         origin_turn_id: str | None = None,
         session_policy: SessionPolicy | None = None,
         session_generation: str | None = None,
+        profile: str | None = None,
     ) -> str:
         """Wait for the same task lifecycle without a background notice."""
         try:
@@ -721,6 +840,7 @@ class SubagentManager:
                 task, label, origin_channel, origin_chat_id, session_key,
                 origin_message_id, temperature, workspace_scope, runtime, announce=False, origin_turn_id=origin_turn_id,
                 session_policy=session_policy, session_generation=session_generation,
+                profile_name=profile,
             )
         except SubagentControlError as exc:
             return ToolResult.error(f"Error: {exc}")
@@ -818,6 +938,7 @@ class SubagentManager:
         status, origin, runtime = record.status, record.origin, record.runtime
         task_id, label = status.task_id, status.label
         origin_message_id, workspace_scope = record.origin_message_id, record.workspace_scope
+        profile = record.profile
         logger.info("Subagent [{}] starting task: {}", task_id,
                     label if record.session.policy.log_content else "[content hidden]")
 
@@ -834,9 +955,11 @@ class SubagentManager:
         if workspace_scope is not None:
             cfg.restrict_to_workspace = workspace_scope.restrict_to_workspace
         # Construct from the agent workspace; the bound scope below supplies the project cwd.
-        tools = self._build_tools(tools_config=cfg, exec_owner_key=record.exec_owner_key)
+        tools = self._build_tools(tools_config=cfg, exec_owner_key=record.exec_owner_key, profile=profile)
         tools = tool_view(tools, disabled=record.session.policy.disabled_tools)
         system_prompt = self._build_subagent_prompt(workspace=root)
+        if profile is not None and profile.system_suffix.strip():
+            system_prompt += "\n\n" + profile.system_suffix.strip()
         if servers := mcp_server_directory(tools):
             system_prompt += "\n\n" + render_template("agent/mcp_servers.md", servers=servers)
         messages: list[dict[str, Any]] = [
@@ -904,7 +1027,11 @@ class SubagentManager:
                 initial_messages=messages,
                 tools=tools,
                 runtime=runtime,
-                max_iterations=record.settings.max_tool_iterations,
+                max_iterations=(
+                    profile.max_iterations
+                    if profile is not None and profile.max_iterations is not None
+                    else record.settings.max_tool_iterations
+                ),
                 max_tool_result_chars=record.settings.max_tool_result_chars,
                 provider_retry_mode=record.settings.provider_retry_mode,
                 hook=hook,

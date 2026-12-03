@@ -192,6 +192,20 @@ class ModelPresetConfig(RequestOverrides):
         )
 
 
+class SubagentProfile(Base):
+    """Tool, model, and prompt scoping applied to one named subagent profile."""
+
+    description: str = ""  # Shown to the orchestrator when it chooses a profile.
+    # Empty keeps every subagent-scope builtin; entries are exact names or fnmatch patterns.
+    # MCP tools are scoped only by ``mcp_servers``.
+    tools: list[str] = Field(default_factory=list)
+    # Empty exposes no MCP tools; entries are server names or fnmatch patterns.
+    mcp_servers: list[str] = Field(default_factory=list)
+    model_preset: str | None = None
+    max_iterations: int | None = Field(default=None, ge=1)
+    system_suffix: str = ""
+
+
 class AgentDefaults(Base):
     """Default agent configuration."""
 
@@ -225,6 +239,9 @@ class AgentDefaults(Base):
     bot_name: str = "nanobot"
     bot_icon: str = "🐈"  # Short icon (emoji or text) shown next to the bot name in CLI; "" to omit
     disabled_skills: list[str] = Field(default_factory=list)  # Skill names to exclude from loading (e.g. ["summarize", "skill-creator"])
+    subagent_profiles: dict[str, SubagentProfile] = Field(
+        default_factory=dict,
+    )  # Named tool/model/prompt scopes selectable through the subagent tool
     session_ttl_minutes: int = Field(
         default=15,
         ge=0,
