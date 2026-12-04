@@ -30,6 +30,11 @@ if TYPE_CHECKING:
     ),
     task=StringSchema("Required for create: the task for the subagent to complete.", min_length=1),
     label=StringSchema("Display label for create."),
+    profile=StringSchema(
+        "Optional create profile name. A profile fixes the subagent's tool set, MCP servers, "
+        "model, iteration limit, and prompt additions.",
+        min_length=1,
+    ),
     temperature=NumberSchema(
         description="Sampling temperature for create; inherits the parent's runtime if omitted.",
         minimum=0.0,
@@ -72,12 +77,20 @@ class SubagentTool(Tool):
 
     @property
     def description(self) -> str:
-        return (
+        base = (
             "Manage the current session's private subagent tasks. "
             "Background results arrive automatically; avoid repeated polling. "
             "Check with a known task_id to read older results. "
             "Partial results or iteration limits do not mean completion."
         )
+        catalog = self._manager.profile_catalog()
+        if not catalog:
+            return base
+        entries = "; ".join(
+            f"{name} ({description})" if description else name
+            for name, description in catalog
+        )
+        return f"{base} Profiles for create: {entries}."
 
     @property
     def concurrency_safe(self) -> bool:
@@ -86,12 +99,13 @@ class SubagentTool(Tool):
     async def execute(
         self, action: str, task_id: str | None = None, message: str | None = None,
         task: str | None = None, label: str | None = None,
-        temperature: float | None = None, wait: bool = False, **kwargs: Any,
+        temperature: float | None = None, wait: bool = False,
+        profile: str | None = None, **kwargs: Any,
     ) -> str:
         if action == "create":
             if not task or not task.strip():
                 return ToolResult.error("Error: create requires a non-empty task")
-            return await self._create_task(task, label, temperature, wait)
+            return await self._create_task(task, label, temperature, wait, profile)
         owner = current_request_session_key()
         try:
             if action == "check":
@@ -116,6 +130,7 @@ class SubagentTool(Tool):
 
     async def _create_task(
         self, task: str, label: str | None, temperature: float | None, wait: bool,
+        profile: str | None = None,
     ) -> str:
         request_ctx = current_request_context()
         if request_ctx is None or request_ctx.runtime is None:
@@ -140,6 +155,7 @@ class SubagentTool(Tool):
             origin_message_id=request_ctx.message_id,
             origin_turn_id=request_ctx.turn_id,
             temperature=temperature,
+            profile=profile,
             workspace_scope=current_workspace_scope(),
             session_policy=SessionPolicy(
                 persist=request_ctx.persist_session,

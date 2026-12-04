@@ -2549,6 +2549,60 @@ The deprecated `agents.defaults.failOnToolError` field is silently ignored when 
 | `agents.defaults.maxConcurrentSubagents` | `4` | Maximum number of subagents that may run at the same time. Additional tasks wait for capacity. |
 
 
+## Subagent Profiles
+
+A profile fixes what one kind of subagent may do. Profiles are selected per task by name; without a profile a subagent keeps the default scope (every subagent-scope builtin tool, no MCP servers).
+
+<details>
+<summary>Manual configuration</summary>
+
+```json
+{
+  "agents": {
+    "defaults": {
+      "subagentProfiles": {
+        "assistant": {
+          "description": "Home Assistant and Kiwi work",
+          "tools": ["read_file", "grep", "find_files"],
+          "mcpServers": ["home-assistant", "kiwi"],
+          "modelPreset": "fast",
+          "maxIterations": 20,
+          "systemSuffix": "Prefer entity_id over device_id and confirm the entity exists before acting."
+        },
+        "coder": {
+          "description": "Repository work",
+          "tools": ["read_file", "write_file", "apply_patch", "exec", "grep", "find_files"]
+        }
+      }
+    }
+  }
+}
+```
+
+</details>
+
+Once at least one profile exists, the `subagent` tool description lists their names and descriptions, so the model knows which one to request:
+
+```json
+{"action": "create", "task": "Lower the cellar humidity alert threshold", "profile": "assistant"}
+```
+
+The profile name is also reported in the task status. Requesting an unknown name fails the call with an error that lists the configured profiles.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `agents.defaults.subagentProfiles.<name>.description` | `""` | Shown to the orchestrator next to the profile name. |
+| `...tools` | `[]` | Builtin tools the subagent keeps. Exact names or `fnmatch` patterns (`web_*`). Empty keeps every subagent-scope builtin. MCP tools are not affected by this list. |
+| `...mcpServers` | `[]` | MCP servers whose tools the subagent may reach. Exact server names or `fnmatch` patterns (`kiwi*`). Empty keeps every MCP server out. |
+| `...modelPreset` | `null` | Model preset for the task. Empty inherits the parent turn's model. |
+| `...maxIterations` | `null` | Iteration cap for the task. Empty uses `agents.defaults.maxToolIterations`. |
+| `...systemSuffix` | `""` | Extra system-prompt text appended for this profile. |
+
+A profile never grants `subagent`, `cron`, or other core-only tools: the subagent scope is applied first, then the profile's allowlist. MCP tools stay behind `tool_search`/`call_tool`, so a profile naming three servers still costs two tool schemas rather than one per server tool.
+
+Profiles are read when the agent starts; editing `subagentProfiles` takes effect after a gateway restart.
+
+
 ## Auto Compact
 
 Configure **Auto-compact idle sessions** and **Idle timeout** in **Settings → System → Sessions**. The next idle scan uses the saved timeout; no gateway restart is needed. The scan interval is configured directly in `config.json`; use `/compact` for an immediate compaction.
