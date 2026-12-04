@@ -59,6 +59,7 @@ from nanobot.utils.prompt_templates import render_template
 
 if TYPE_CHECKING:
     from nanobot.agent.memory import Consolidator
+    from nanobot.agent.skills import SkillsLoader
 
 
 class _SubagentOrigin(TypedDict):
@@ -100,6 +101,7 @@ class _ProfileSpec:
 
     name: str
     tools: tuple[str, ...] = ()
+    skills: tuple[str, ...] = ()
     mcp_servers: tuple[str, ...] = ()
     model_preset: str | None = None
     max_iterations: int | None = None
@@ -628,6 +630,7 @@ class SubagentManager:
         return _ProfileSpec(
             name=name,
             tools=tuple(configured.tools),
+            skills=tuple(configured.skills),
             mcp_servers=tuple(configured.mcp_servers),
             model_preset=configured.model_preset,
             max_iterations=configured.max_iterations,
@@ -971,7 +974,7 @@ class SubagentManager:
         # Construct from the agent workspace; the bound scope below supplies the project cwd.
         tools = self._build_tools(tools_config=cfg, exec_owner_key=record.exec_owner_key, profile=profile)
         tools = tool_view(tools, disabled=record.session.policy.disabled_tools)
-        system_prompt = self._build_subagent_prompt(workspace=root)
+        system_prompt = self._build_subagent_prompt(workspace=root, profile=profile)
         if profile is not None and profile.system_suffix.strip():
             system_prompt += "\n\n" + profile.system_suffix.strip()
         if servers := mcp_server_directory(tools):
@@ -1152,15 +1155,41 @@ class SubagentManager:
         await self.bus.publish_inbound(msg)
         logger.debug("Subagent [{}] announced result to {}:{}", task_id, origin['channel'], origin['chat_id'])
 
-    def _build_subagent_prompt(self, workspace: Path | None = None) -> str:
+    def _profile_skill_exclude(
+        self,
+        loader: SkillsLoader,
+        profile: _ProfileSpec | None,
+    ) -> set[str]:
+        """Skills to hide from a profile's summary; an empty allowlist hides none."""
+        if profile is None or not profile.skills:
+            return set()
+        names = {entry["name"] for entry in loader.list_skills(filter_unavailable=False)}
+        for selector in profile.skills:
+            if selector not in names and not any(ch in selector for ch in "*?["):
+                logger.warning(
+                    "Subagent profile '{}' names unknown skill '{}'",
+                    profile.name, selector,
+                )
+        return {name for name in names if not _matches_any(name, profile.skills)}
+
+    def _build_subagent_prompt(
+        self,
+        workspace: Path | None = None,
+        profile: _ProfileSpec | None = None,
+    ) -> str:
         from nanobot.agent.skills import SkillsLoader
 
         agent_workspace = self.workspace.expanduser().resolve()
         project_workspace = workspace.expanduser().resolve() if workspace else agent_workspace
-        skills_summary = SkillsLoader(
+        loader = SkillsLoader(
             self.workspace,
             disabled_skills=self.disabled_skills,
-        ).build_skills_summary(workspace=project_workspace)
+        )
+        with loader.snapshot():
+            skills_summary = loader.build_skills_summary(
+                exclude=self._profile_skill_exclude(loader, profile),
+                workspace=project_workspace,
+            )
         history_log = (
             str(agent_workspace / "memory" / "history.jsonl")
             if agent_workspace != project_workspace

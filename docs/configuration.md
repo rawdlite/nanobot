@@ -2564,6 +2564,7 @@ A profile fixes what one kind of subagent may do. Profiles are selected per task
         "assistant": {
           "description": "Home Assistant and Kiwi work",
           "tools": ["read_file", "grep", "find_files"],
+          "skills": ["kiwi-*"],
           "mcpServers": ["home-assistant", "kiwi"],
           "modelPreset": "fast",
           "maxIterations": 20,
@@ -2593,12 +2594,13 @@ The profile name is also reported in the task status. Requesting an unknown name
 |--------|---------|-------------|
 | `agents.defaults.subagentProfiles.<name>.description` | `""` | Shown to the orchestrator next to the profile name. |
 | `...tools` | `[]` | Builtin tools the subagent keeps. Exact names or `fnmatch` patterns (`web_*`). Empty keeps every subagent-scope builtin. MCP tools are not affected by this list. |
+| `...skills` | `[]` | Skills listed in the subagent's system prompt. Exact names or `fnmatch` patterns (`kiwi-*`). Empty lists every skill. Globally disabled skills stay hidden either way. |
 | `...mcpServers` | `[]` | MCP servers whose tools the subagent may reach. Exact server names or `fnmatch` patterns (`kiwi*`). Empty keeps every MCP server out. |
 | `...modelPreset` | `null` | Model preset for the task. Empty inherits the parent turn's model. |
 | `...maxIterations` | `null` | Iteration cap for the task. Empty uses `agents.defaults.maxToolIterations`. |
 | `...systemSuffix` | `""` | Extra system-prompt text appended for this profile. |
 
-A profile never grants `subagent`, `cron`, or other core-only tools: the subagent scope is applied first, then the profile's allowlist. MCP tools stay behind `tool_search`/`call_tool`, so a profile naming three servers still costs two tool schemas rather than one per server tool.
+A profile never grants `subagent`, `cron`, or other core-only tools: the subagent scope is applied first, then the profile's allowlist. MCP tools stay behind `tool_search`/`call_tool`, so a profile naming three servers still costs two tool schemas rather than one per server tool. Skill scoping shapes the prompt only: a profile that names skills gets just those summaries, which keeps the subagent prompt small.
 
 Profiles are read when the agent starts; editing `subagentProfiles` takes effect after a gateway restart.
 

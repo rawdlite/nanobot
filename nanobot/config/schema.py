@@ -199,6 +199,8 @@ class SubagentProfile(Base):
     # Empty keeps every subagent-scope builtin; entries are exact names or fnmatch patterns.
     # MCP tools are scoped only by ``mcp_servers``.
     tools: list[str] = Field(default_factory=list)
+    # Empty lists every skill in the subagent prompt; entries are skill names or fnmatch patterns.
+    skills: list[str] = Field(default_factory=list)
     # Empty exposes no MCP tools; entries are server names or fnmatch patterns.
     mcp_servers: list[str] = Field(default_factory=list)
     model_preset: str | None = None
