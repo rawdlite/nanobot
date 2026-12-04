@@ -326,6 +326,7 @@ def test_config_parses_camel_case_subagent_profiles():
                     "assistant": {
                         "description": "Home Assistant work",
                         "tools": ["read_file"],
+                        "skills": ["kiwi-*"],
                         "mcpServers": ["home-assistant"],
                         "modelPreset": "fast",
                         "maxIterations": 12,
@@ -339,6 +340,7 @@ def test_config_parses_camel_case_subagent_profiles():
     profile = config.agents.defaults.subagent_profiles["assistant"]
     assert profile.description == "Home Assistant work"
     assert profile.tools == ["read_file"]
+    assert profile.skills == ["kiwi-*"]
     assert profile.mcp_servers == ["home-assistant"]
     assert profile.model_preset == "fast"
     assert profile.max_iterations == 12
@@ -356,3 +358,63 @@ def test_config_round_trips_subagent_profiles(tmp_path):
 
     assert config.agents.defaults.subagent_profiles["coder"].tools == ["exec"]
     assert "subagentProfiles" in config.model_dump(by_alias=True)["agents"]["defaults"]
+
+
+def _skill_dir(root: Path, name: str, description: str) -> None:
+    skill = root / "skills" / name / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(f"---\ndescription: {description}\n---\nBody", encoding="utf-8")
+
+
+def test_profile_skills_allowlist_filters_the_prompt(tmp_path):
+    _skill_dir(tmp_path, "alpha-skill", "alpha work")
+    _skill_dir(tmp_path, "beta-skill", "beta work")
+    manager = _manager(tmp_path, profiles={"assistant": SubagentProfile()})
+
+    plain = manager._build_subagent_prompt()
+    scoped = manager._build_subagent_prompt(profile=_spec(tmp_path, skills=["alpha-*"]))
+
+    assert "alpha-skill" in plain and "beta-skill" in plain
+    assert "alpha-skill" in scoped
+    assert "beta-skill" not in scoped
+    # Built-in skills are filtered by the same allowlist.
+    assert "skill-creator" not in scoped
+
+
+def test_profile_without_skills_keeps_every_skill(tmp_path):
+    _skill_dir(tmp_path, "alpha-skill", "alpha work")
+    manager = _manager(tmp_path, profiles={"coder": SubagentProfile()})
+
+    assert (
+        manager._build_subagent_prompt(profile=_spec(tmp_path))
+        == manager._build_subagent_prompt()
+    )
+
+
+def test_profile_with_unmatched_skills_allowlist_lists_no_workspace_skill(tmp_path):
+    _skill_dir(tmp_path, "alpha-skill", "alpha work")
+    manager = _manager(tmp_path, profiles={"coder": SubagentProfile()})
+
+    prompt = manager._build_subagent_prompt(profile=_spec(tmp_path, skills=["missing-*"]))
+
+    assert "alpha-skill" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_profile_skills_apply_to_running_tasks(tmp_path):
+    _skill_dir(tmp_path, "alpha-skill", "alpha work")
+    _skill_dir(tmp_path, "beta-skill", "beta work")
+    provider = MagicMock(spec=LLMProvider)
+    provider.get_default_model.return_value = "test"
+    manager = _manager(tmp_path, profiles={"assistant": SubagentProfile(skills=["alpha-*"])})
+    manager.runner.run = AsyncMock(
+        return_value=AgentRunResult(final_content="ok", messages=[], stop_reason="completed"),
+    )
+    manager._announce_result = AsyncMock()
+
+    await manager.spawn("check", runtime=_runtime(provider), profile="assistant")
+    await asyncio.gather(*manager._running_tasks.values(), return_exceptions=True)
+
+    prompt = manager.runner.run.call_args.args[0].initial_messages[0]["content"]
+    assert "alpha-skill" in prompt
+    assert "beta-skill" not in prompt
