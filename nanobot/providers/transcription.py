@@ -575,6 +575,21 @@ class GroqTranscriptionProvider(_SingleRequestTranscriptionProvider):
     _default_url = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 
+class MistralTranscriptionProvider(_SingleRequestTranscriptionProvider):
+    """Voice transcription provider using Mistral's Voxtral API.
+
+    Same multipart ``file`` + ``model`` contract as OpenAI Whisper, so the
+    shared single-request flow applies; the response carries ``text``.
+    """
+
+    _label = "Mistral"
+    _key_env = "MISTRAL_API_KEY"
+    _default_model = "voxtral-mini-latest"
+
+    _base_env = "MISTRAL_TRANSCRIPTION_BASE_URL"
+    _default_url = "https://api.mistral.ai/v1/audio/transcriptions"
+
+
 class OpenRouterTranscriptionProvider(_SingleRequestTranscriptionProvider):
     """Voice transcription provider using OpenRouter's speech-to-text endpoint."""
 

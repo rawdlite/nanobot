@@ -75,6 +75,12 @@ TRANSCRIPTION_PROVIDERS: tuple[TranscriptionProviderSpec, ...] = (
         adapter="nanobot.providers.transcription:AssemblyAITranscriptionProvider",
     ),
     TranscriptionProviderSpec(
+        name="mistral",
+        default_model="voxtral-mini-latest",
+        adapter="nanobot.providers.transcription:MistralTranscriptionProvider",
+        aliases=("voxtral",),
+    ),
+    TranscriptionProviderSpec(
         name="siliconflow",
         default_model="FunAudioLLM/SenseVoiceSmall",
         adapter="nanobot.providers.transcription:OpenAITranscriptionProvider",
