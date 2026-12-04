@@ -98,7 +98,7 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { HoverHint } from "@/components/ui/hover-hint";
 import { fetchSettings, fetchWorkbenchKeys, fetchWorkspaces } from "@/lib/api";
-import { isNativeRuntime } from "@/lib/runtime";
+import { isManagedDesktopWindow, isNativeRuntime } from "@/lib/runtime";
 import { projectNameFromPath, scopeWithAccessMode } from "@/lib/workspace";
 import {
   createTemporaryChatSession,
@@ -1356,7 +1356,7 @@ function Shell({
     const visit = ++creationNavigation.current;
     setCreatingPaneKey(activeKey);
     try {
-      const scope = activeWorkspaceScope;
+      const scope = sessionWorkspaceScope ?? workspaces?.default_scope ?? null;
       const chatId = await createChat(scope);
       const paneKey = `websocket:${chatId}`;
       const origin = paneOrigins.current;
@@ -1390,7 +1390,8 @@ function Shell({
     activeSession,
     activeTabKey,
     activeTabState,
-    activeWorkspaceScope,
+    sessionWorkspaceScope,
+    workspaces?.default_scope,
     createChat,
     creatingPane,
     navigate,
@@ -2220,7 +2221,7 @@ function Shell({
                       titleOverrides={sidebarState.title_overrides}
                       sessions={topicSessions}
                       onSectionChange={onSettingsSectionChange}
-                      onLogout={onLogout}
+                      onLogout={isManagedDesktopWindow() ? undefined : onLogout}
                       onRestart={onRestart}
                       onNativeEngineRestart={onNativeEngineRestart}
                       isRestarting={isRestarting}

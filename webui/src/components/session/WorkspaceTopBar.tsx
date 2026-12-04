@@ -8,7 +8,6 @@ import {
   AutomationsIcon,
   CalendarClock,
   Check,
-  ChevronDown,
   ChevronRight,
   ComposeIcon,
   MoreHorizontal,
@@ -56,8 +55,8 @@ function isApplePlatform(): boolean {
   return /mac|iphone|ipad|ipod/i.test(platform);
 }
 
-function BreadcrumbChevron({ className }: { className?: string }) {
-  return <ChevronRight className={className} />;
+function BreadcrumbMenuChevron() {
+  return <ChevronRight className="h-3.5 w-3.5 transition-transform duration-150 ease-out group-data-[state=open]/crumb:rotate-90" />;
 }
 
 function BreadcrumbMenu({ label, open, onOpenChange, className, testId, children }: {
@@ -74,8 +73,8 @@ function BreadcrumbMenu({ label, open, onOpenChange, className, testId, children
   }}>
     <DropdownMenuTrigger asChild>
       <button type="button" ref={trigger} aria-label={label} data-testid={testId}
-        className="host-no-drag inline-flex h-6 w-5 shrink-0 items-center justify-center rounded-full text-muted-foreground/70 hover:bg-foreground/[0.055] hover:text-foreground data-[state=open]:text-foreground">
-        <ChevronDown className="h-3.5 w-3.5" aria-hidden />
+        className="host-no-drag group/crumb inline-flex h-6 w-5 shrink-0 items-center justify-center rounded-full text-muted-foreground/70 hover:bg-foreground/[0.055] hover:text-foreground data-[state=open]:text-foreground">
+        <BreadcrumbMenuChevron />
       </button>
     </DropdownMenuTrigger>
     <DropdownMenuContent align="start" alignOffset={offset} sideOffset={8} className={className}
@@ -200,13 +199,27 @@ export function WorkspaceTopBar({
         }} />
     </div>
   );
-  const renameAction = <HoverHint content={t("chat.rename")} side="bottom">
-    <button ref={renameButton} type="button" aria-label={t("chat.rename")}
-      onClick={() => setEditingKey(activeKey)}
-      className="icon-action host-no-drag relative inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity group-hover/title:opacity-100 focus-visible:opacity-100 hover:text-foreground">
-      <Pencil className="h-3 w-3" aria-hidden />
-    </button>
-  </HoverHint>;
+  function sessionTitle(pane: EnrichedSession) {
+    const key = pane.session.key;
+    const current = key === activeKey;
+    return <HoverHint key={key} content={t("chat.doubleClickRename")} side="bottom" enabled={current}>
+      <button type="button" ref={current ? renameButton : undefined}
+        aria-current={isSplitChat && current ? "page" : undefined}
+        aria-keyshortcuts={current ? "F2" : undefined}
+        aria-label={current ? `${t("chat.rename")}: ${pane.title}` : undefined}
+        className={cn("host-no-drag h-7 min-w-0 select-none truncate text-start",
+          isSplitChat ? "max-w-[9rem] rounded-md px-2 transition-colors xl:max-w-[12rem]" : "rounded-sm",
+          current ? "cursor-text font-medium text-foreground/90" : "text-muted-foreground/70 hover:text-foreground",
+          isSplitChat && current && "bg-foreground/[0.055] dark:bg-white/[0.08]")}
+        onClick={event => {
+          if (!current) onSelectSession(key);
+          else if (event.detail === 0) setEditingKey(key);
+        }}
+        onDoubleClick={() => { if (current) setEditingKey(key); }}
+        onKeyDown={event => { if (current && event.key === "F2") { event.preventDefault(); setEditingKey(key); } }}
+      >{pane.title}</button>
+    </HoverHint>;
+  }
 
   const archiveActive = inChat && activeSession && (activeSession.archived
     || (activeSession.attention !== "running" && activeSession.attention !== "recovery"))
@@ -355,7 +368,6 @@ export function WorkspaceTopBar({
   );
 
   const breadcrumbArrowClass = "host-no-drag group/crumb inline-flex h-6 w-5 shrink-0 items-center justify-center rounded-full text-muted-foreground/55 transition-colors duration-150 hover:bg-foreground/[0.055] hover:text-foreground data-[state=open]:text-foreground dark:hover:bg-white/[0.09] focus-visible:outline-none";
-  const breadcrumbArrowWrapClass = "inline-flex h-3.5 w-3.5 origin-center items-center justify-center transition-transform duration-150 ease-out group-data-[state=open]/crumb:rotate-90";
   const showHoverSessionDetail = Boolean(inChat && activeSession && !mobile && !isSplitChat);
   const canDragTitlebar = hostChromeInset || (typeof window !== "undefined" && Boolean(window.webkit?.messageHandlers?.nanobotTitlebarDrag));
   const hasChatBreadcrumb = Boolean(inChat && (activeSession || activeTemporaryTitle));
@@ -442,7 +454,7 @@ export function WorkspaceTopBar({
         {/* Compact mobile session title when in chat (< md) */}
         {mobile && inChat && (activeSession || activeTemporaryTitle) ? (
           <div className="flex min-w-0 flex-1 items-center gap-0.5 text-[13px] md:hidden">
-            <BreadcrumbChevron className="h-3.5 w-3.5 shrink-0 text-muted-foreground/45" />
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/45" />
             {mobile && editor ? editor : <button
               type="button"
               onClick={() => onOpenOverview(activeSession?.project.id ?? null)}
@@ -459,7 +471,7 @@ export function WorkspaceTopBar({
         {hasSurfaceBreadcrumb ? (
           <nav
             aria-label={t("workspace.navigation.breadcrumb")}
-            className="flex min-w-0 translate-y-[1px] items-center gap-0.5 text-[13px] leading-none"
+            className="flex min-w-0 translate-y-[1px] items-center gap-0.5 text-[13px] leading-normal"
           >
             <DropdownMenu modal={false} open={rootMenuOpen} onOpenChange={setRootMenuOpen}>
               <DropdownMenuTrigger asChild>
@@ -468,9 +480,7 @@ export function WorkspaceTopBar({
                   aria-label={t("workspace.navigation.switchView")}
                   className={breadcrumbArrowClass}
                 >
-                  <span className={breadcrumbArrowWrapClass}>
-                    <BreadcrumbChevron className="h-3.5 w-3.5" />
-                  </span>
+                  <BreadcrumbMenuChevron />
                 </button>
               </DropdownMenuTrigger>
               {surfacesMenuContent}
@@ -484,7 +494,7 @@ export function WorkspaceTopBar({
         {/* Interactive breadcrumb in Chat (desktop) */}
         {inChat && (activeSession || activeTemporaryTitle) ? (
           <div
-            className={cn("hidden min-w-0 flex-1 translate-y-[1px] items-center gap-0.5 text-[13px] leading-none md:flex", !editing && "overflow-hidden")}
+            className={cn("hidden min-w-0 flex-1 translate-y-[1px] items-center gap-0.5 text-[13px] leading-normal md:flex", !editing && "overflow-hidden")}
           >
             {activeSession ? (
               <>
@@ -499,38 +509,12 @@ export function WorkspaceTopBar({
 
                 {isSplitChat && !mobile && editor ? editor : isSplitChat ? (
                   <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden pl-0.5">
-                    {visiblePanes.map((pane) => {
-                      const paneActive = pane.session.key === activeSession.session.key;
-                      return (
-                        <span key={pane.session.key} className="group/title inline-flex min-w-0 shrink items-center">
-                          <button
-                            type="button"
-                            aria-current={paneActive ? "page" : undefined}
-                            onClick={() => onSelectSession(pane.session.key)}
-                            className={cn(
-                              "host-no-drag inline-flex h-7 min-w-0 max-w-[9rem] shrink items-center gap-1.5 overflow-hidden rounded-md px-2 transition-colors xl:max-w-[12rem]",
-                              paneActive
-                                ? "bg-foreground/[0.055] font-medium text-foreground dark:bg-white/[0.08]"
-                                : "text-muted-foreground/70 hover:text-foreground",
-                            )}
-                          >
-                            {pane.attention !== "idle" ? (
-                              <SessionStatusDot state={pane.attention} size="sm" />
-                            ) : null}
-                            <span className="truncate">{pane.title}</span>
-                          </button>
-                          {paneActive && renameAction}
-                        </span>
-                      );
-                    })}
+                    {visiblePanes.map(sessionTitle)}
                   </div>
                 ) : !showHoverSessionDetail ? (
                   <div className="flex min-w-0 flex-1 items-center gap-2 pl-0.5">
                     <MutedHandleBadge handle={activeSession.session.handle} />
-                    {!mobile && editor ? editor : <span className="group/title inline-flex min-w-0 items-center gap-0.5">
-                      <span className="truncate font-medium text-foreground/90">{activeSession.title}</span>
-                      {renameAction}
-                    </span>}
+                    <span className="truncate font-medium text-foreground/90">{activeSession.title}</span>
                   </div>
                 ) : null}
                 {isSplitChat && switcher}
@@ -555,21 +539,13 @@ export function WorkspaceTopBar({
             ref={detailCapsuleRef}
             data-edit-title={editing ? activeSession.title : undefined}
             className={cn(
-              "session-crumb-detail liquid-glass-capsule host-no-drag hidden h-9 min-w-0 items-center gap-2 rounded-full px-3 text-[13px] leading-none md:inline-flex",
+              "session-crumb-detail liquid-glass-capsule host-no-drag hidden h-9 min-w-0 items-center gap-2 rounded-full px-3 text-[13px] leading-normal md:inline-flex",
               editing ? "min-w-[14rem] max-w-[min(24rem,calc(50vw-9rem))]" : "max-w-[min(19rem,max(10rem,calc(50vw-11rem)))]",
             )}
           >
             <MutedHandleBadge handle={activeSession.session.handle} />
             {editor || <span className="inline-flex min-w-0 items-center gap-0.5">
-              <HoverHint content={t("chat.doubleClickRename")} side="bottom">
-                <button ref={renameButton} type="button" aria-keyshortcuts="F2"
-                  aria-label={`${t("chat.rename")}: ${activeSession.title}`}
-                  className="host-no-drag h-7 min-w-0 cursor-text select-none truncate rounded-sm text-start font-medium text-foreground/90"
-                  onDoubleClick={() => setEditingKey(activeKey)}
-                  onClick={event => { if (event.detail === 0) setEditingKey(activeKey); }}
-                  onKeyDown={event => { if (event.key === "F2") { event.preventDefault(); setEditingKey(activeKey); } }}
-                >{activeSession.title}</button>
-              </HoverHint>
+              {sessionTitle(activeSession)}
               {switcher}
             </span>}
           </div>
