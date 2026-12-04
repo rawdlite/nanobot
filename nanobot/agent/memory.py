@@ -860,6 +860,8 @@ class Consolidator:
     """Coordinate session Memory checkpoints through ``MemoryArchiver``."""
 
     _SAFETY_BUFFER = 1024  # extra headroom for tokenizer estimation drift
+    _ARCHIVE_PROMPT_RESERVE = 2048  # consolidator prompt plus tool schemas
+    _ARCHIVE_FIT_ATTEMPTS = 4
 
     def __init__(
         self,
@@ -910,11 +912,20 @@ class Consolidator:
 
         max_output_tokens = max(0, runtime.generation.max_tokens)
         input_token_budget = runtime.context_window_tokens - max_output_tokens
+        history = accepted_messages
+        if provider_state is None:
+            history = self._bounded_archive_history(
+                accepted_messages,
+                runtime=runtime,
+                session_key=session_key,
+                tools=tools,
+                input_token_budget=input_token_budget,
+            )
         summary = await self.archiver.archive(
             source_messages,
             runtime=runtime,
             session_key=session_key,
-            history=accepted_messages,
+            history=history,
             request_tools=tools,
             retry_budget=RetryBudget(remaining=2),
             input_token_budget=input_token_budget,
@@ -925,6 +936,66 @@ class Consolidator:
         if summary is None:
             return None
         return await asyncio.to_thread(truncate_text_to_tokens, summary, max(1, max_output_tokens))
+
+    def _bounded_archive_history(
+        self,
+        accepted_messages: list[dict[str, Any]],
+        *,
+        runtime: LLMRuntime,
+        session_key: str,
+        tools: list[dict[str, Any]],
+        input_token_budget: int,
+    ) -> list[dict[str, Any]]:
+        """Trim the archive input so a stove-piped transcript can still be compacted.
+
+        Compaction replaces the accepted transcript with a summary, so the archive
+        request has to fit the model window. A session whose accepted transcript grew
+        past that window used to fail every attempt (``ArchiveError``) and could never
+        recover, because nothing was ever summarized. Keeping the newest turns that
+        fit - the same replay rule ``archive_session`` uses - restores progress.
+        """
+        if input_token_budget <= 0 or not accepted_messages:
+            return accepted_messages
+        prompt_message = {
+            "role": "user",
+            "content": render_template(
+                "agent/consolidator_archive.md",
+                strip=True,
+                archive_count=len(accepted_messages),
+            ),
+        }
+        estimated, _source = estimate_prompt_tokens_chain(
+            runtime.provider,
+            runtime.model,
+            [*accepted_messages, prompt_message],
+            tools,
+        )
+        if estimated <= input_token_budget:
+            return accepted_messages
+
+        transcript = Session(key=session_key, messages=[dict(m) for m in accepted_messages])
+        remaining = input_token_budget - self._ARCHIVE_PROMPT_RESERVE
+        history: list[dict[str, Any]] = []
+        for _attempt in range(self._ARCHIVE_FIT_ATTEMPTS):
+            if remaining <= 0:
+                history = []
+                break
+            history = transcript.get_text_history(max_tokens=remaining)
+            estimated, _source = estimate_prompt_tokens_chain(
+                runtime.provider,
+                runtime.model,
+                [*history, prompt_message],
+                tools,
+            )
+            if estimated <= input_token_budget:
+                return history
+            remaining -= estimated - input_token_budget + self._SAFETY_BUFFER
+        logger.warning(
+            "Archive input for {} exceeds the model window even after trimming to {} message(s)",
+            session_key,
+            len(history),
+        )
+        return history
 
     async def summarize_provider_compaction(
         self,

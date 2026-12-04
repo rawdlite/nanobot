@@ -152,6 +152,36 @@ class TestTurnTranscriptSummary:
         assert call["messages"] == [*accepted, {"role": "user", "content": _ARCHIVE_PROMPT}]
         assert call["tools"] == tools
 
+    async def test_oversized_transcript_is_trimmed_to_fit_the_window(
+        self,
+        consolidator,
+        mock_provider,
+        runtime,
+    ):
+        accepted = [
+            {"role": "system", "content": "stable system"},
+            {"role": "user", "content": "old request " + "x" * 20000},
+            {"role": "assistant", "content": "old reply " + "y" * 20000},
+            {"role": "user", "content": "newest request"},
+        ]
+        mock_provider.chat_stream_with_retry.return_value = LLMResponse(
+            content="trimmed checkpoint",
+        )
+
+        result = await consolidator.summarize_transcript(
+            accepted,
+            None,
+            runtime=runtime,
+            session_key="test:oversized",
+            tools=[],
+        )
+
+        assert result == "trimmed checkpoint"
+        request = mock_provider.chat_stream_with_retry.await_args.kwargs["messages"]
+        assert request[-1] == {"role": "user", "content": _ARCHIVE_PROMPT}
+        assert {"role": "user", "content": "newest request"} in request
+        assert not any("xxxx" in str(message.get("content")) for message in request)
+
     async def test_nonpersistent_summary_retries_without_journaling(
         self,
         consolidator,

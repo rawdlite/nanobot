@@ -24,7 +24,6 @@
     "types": ["node", "vite/client", "vitest/globals", "@testing-library/jest-dom"],
     "typeRoots": ["./node_modules/@types", "./node_modules"],
 
-    "baseUrl": ".",
     "paths": {
       "@/*": ["./src/*"],
       "vitest": ["./node_modules/vitest"],
