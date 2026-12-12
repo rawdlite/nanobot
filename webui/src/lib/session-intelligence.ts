@@ -5,18 +5,26 @@ import { normalizeWorkspacePath, projectNameFromPath, sameWorkspacePath } from "
 export type SessionAttentionState = "recovery" | "running" | "updated" | "idle";
 export type CleanupReason = "stale" | "quick_chat";
 
-export const STALE_CLEANUP_DAYS = 7;
-export const QUICK_CHAT_IDLE_HOURS = 24;
-export const QUICK_CHAT_SPAN_MINUTES = 5;
+const STALE_CLEANUP_DAYS = 7;
+const QUICK_CHAT_IDLE_HOURS = 24;
+const QUICK_CHAT_SPAN_MINUTES = 5;
 
 const STALE_THRESHOLD_MS = STALE_CLEANUP_DAYS * 24 * 60 * 60 * 1000;
 const QUICK_CHAT_IDLE_MS = QUICK_CHAT_IDLE_HOURS * 60 * 60 * 1000;
 const QUICK_CHAT_SPAN_MS = QUICK_CHAT_SPAN_MINUTES * 60 * 1000;
 
-export const GENERAL_PROJECT_ID = "workspace:general";
+const GENERAL_PROJECT_ID = "workspace:general";
+
+// A navigation workspace only; the gateway still owns the actual tool scope.
+const CHANNEL_WORKSPACE_PREFIX = "workspace:channel:";
+export function isChannelWorkspace(id: string | null | undefined): boolean {
+  return id?.startsWith(CHANNEL_WORKSPACE_PREFIX) ?? false;
+}
+export type OverviewScope = "all" | { projectId: string };
 
 export interface ProjectIdentity {
   id: string;
+  channelPlatformEnabled?: boolean;
   key: string | null;
   name: string;
   path: string | null;
@@ -76,6 +84,7 @@ export interface SessionIntelligenceOptions {
   activeKey: string | null;
   defaultWorkspacePath?: string | null;
   generalLabel: string;
+  channelLabel: (platform: string) => string;
   fallbackTitle: string;
   nowMs?: number;
 }
@@ -94,11 +103,20 @@ export interface SessionIntelligenceSnapshot {
 }
 
 export function resolveProjectIdentity(
-  session: Pick<ChatSummary, "workspaceScope">,
+  session: Pick<ChatSummary, "workspaceScope" | "kind" | "channel" | "channelPlatformEnabled">,
   projectNameOverrides: Record<string, string>,
   defaultWorkspacePath: string | null | undefined,
   generalLabel: string,
+  channelLabel: SessionIntelligenceOptions["channelLabel"],
 ): ProjectIdentity {
+  if (session.kind === "channel") {
+    // Group runtime instances of a platform, never the addresses of their chats or threads.
+    const [platform] = session.channel.split(".", 1);
+    return {
+      id: CHANNEL_WORKSPACE_PREFIX + platform, key: null, path: null, name: channelLabel(platform),
+      isGeneral: false, channelPlatformEnabled: session.channelPlatformEnabled,
+    };
+  }
   const scope = session.workspaceScope;
   const rawPath = scope?.project_path?.trim() || "";
   if (!rawPath || sameWorkspacePath(rawPath, defaultWorkspacePath)) {
@@ -180,7 +198,7 @@ const ATTENTION_PRIORITY: Record<SessionAttentionState, number> = {
   idle: 3,
 };
 
-export function compareByAttentionAndRecency(a: EnrichedSession, b: EnrichedSession): number {
+function compareByAttentionAndRecency(a: EnrichedSession, b: EnrichedSession): number {
   const attentionDelta = ATTENTION_PRIORITY[a.attention] - ATTENTION_PRIORITY[b.attention];
   if (attentionDelta !== 0) return attentionDelta;
   const pinDelta = Number(b.pinned) - Number(a.pinned);
@@ -238,7 +256,7 @@ export function buildSessionIntelligence(
     const updatedMs = parseTimestampMs(session.updatedAt ?? session.createdAt);
     const createdMs = parseTimestampMs(session.createdAt ?? session.updatedAt);
     const automationCount = options.automationCountsByKey === null ? null : options.automationCountsByKey.get(session.key) ?? 0;
-    const cleanupReason = classifyCleanupReason({
+    const cleanupReason = session.kind === "channel" ? null : classifyCleanupReason({
       archived,
       pinned,
       attention,
@@ -253,6 +271,7 @@ export function buildSessionIntelligence(
       options.projectNameOverrides,
       options.defaultWorkspacePath,
       options.generalLabel,
+      options.channelLabel,
     );
     const wb = workbenchMembership.get(session.key);
     const enriched: EnrichedSession = {

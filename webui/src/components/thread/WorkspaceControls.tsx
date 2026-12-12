@@ -1,3 +1,7 @@
+import { IconSearchField, SearchMark, SearchSummary, useSettledSearch } from "@/components/ui/search";
+import { motion } from "motion/react";
+import { MOTION_SPRINGS } from "@/components/ui/motion-presets";
+import { BlurMorph, useMotionAllowed } from "@/components/ui/motion-primitives";
 import "./workspace-controls.css";
 
 import {
@@ -15,7 +19,6 @@ import {
   Laptop,
   Pencil,
   RestrictedAccessIcon,
-  Search,
   HardDrive,
   Star,
   WorkspaceIcon,
@@ -28,10 +31,9 @@ import { Button } from "@/components/ui/button";
 import { floatingItemClassName, floatingItemFocusClassName } from "@/components/ui/floating-surface";
 import { HoverHint, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { Input, SearchInput } from "@/components/ui/input";
+import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogTrigger, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { SidebarSelectionHighlight, SIDEBAR_SELECTION_ITEM_CLASS } from "@/components/SidebarSelectionHighlight";
-import { HostConnectionStatus } from "@/components/remote/HostConnectionStatus";
 import type { WorkspaceScopePayload, ProjectDirectory, WorkspaceDirectoriesPayload, WorkspacesPayload } from "@/lib/types";
 import { createWorkspaceDirectoryCache } from "@/lib/workspace-directory-cache";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
@@ -43,13 +45,27 @@ function WorkspaceFavoriteButton({ path, pinned, busy, onToggle }: {
   path: string; pinned: boolean; busy: boolean; onToggle: () => void;
 }) {
   const { t } = useTranslation();
+  const motionAllowed = useMotionAllowed();
+  const interacted = useRef(false);
   const label = t(pinned ? "workspace.picker.unpin" : "workspace.picker.pin", { name: projectNameFromPath(path) });
+  const icon = <Star className={cn("h-3.5 w-3.5 transition-colors duration-150", pinned && "fill-current text-foreground")} />;
   return (
     <HoverHint content={label}>
       <button type="button" aria-label={label} aria-pressed={pinned} disabled={busy}
-        onMouseDown={event => event.preventDefault()} onClick={onToggle}
-        className="workspace-picker-favorite touch-target absolute right-1 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-control text-muted-foreground outline-none hover:bg-foreground/[0.055] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none">
-        <Star className={cn("h-3.5 w-3.5", pinned && "fill-current text-foreground")} />
+        onMouseDown={event => event.preventDefault()}
+        onClick={() => { interacted.current = true; onToggle(); }}
+        className="workspace-picker-favorite touch-target absolute right-1 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-control text-muted-foreground outline-none transition-[color,background-color,transform] duration-150 hover:bg-foreground/[0.055] hover:text-foreground motion-safe:active:scale-90 focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none">
+        {motionAllowed ? (
+          <motion.span
+            key={pinned ? "pinned" : "unpinned"}
+            initial={interacted.current ? { scale: pinned ? 0.65 : 0.85 } : false}
+            animate={{ scale: 1 }}
+            transition={MOTION_SPRINGS.bouncy}
+            className="inline-flex items-center justify-center"
+          >
+            {icon}
+          </motion.span>
+        ) : icon}
       </button>
     </HoverHint>
   );
@@ -75,19 +91,22 @@ function PickerToolButton({ label, disabled, onClick, children }: {
   </HoverHint>;
 }
 
-const DIRECTORY_ROW_HEIGHT = 44;
+const DIRECTORY_ROW_REM = 2.75;
 const DIRECTORY_OVERSCAN = 4;
 const PLACE_BUTTON_CLASS = "h-9 w-full shrink-0 justify-start gap-2 rounded-control px-3 font-normal aria-[current=location]:bg-foreground/[0.07]";
 
-function WorkspaceDirectoryColumn({ options, activeIndex, selectedPath, initialScrollTop, visitRevision, renderOption, children, style, className, ...props }: {
+function WorkspaceDirectoryColumn({ options, activeIndex, selectedPath, initialScrollTop, visitRevision, loading, renderOption, children, style, className, ...props }: {
   options: PickerOption[];
   activeIndex: number | null;
   selectedPath: string | null;
   initialScrollTop: number;
   visitRevision: number;
+  loading: boolean;
   renderOption: (option: PickerOption, index: number) => ReactElement;
 } & HTMLAttributes<HTMLDivElement>) {
   const viewportRef = useRef<HTMLDivElement>(null);
+  const rulerRef = useRef<HTMLSpanElement>(null);
+  const [rowHeight, setRowHeight] = useState(DIRECTORY_ROW_REM * 16);
   const [firstRow, setFirstRow] = useState(0);
   const [visibleRows, setVisibleRows] = useState(1);
   useLayoutEffect(() => {
@@ -96,69 +115,68 @@ function WorkspaceDirectoryColumn({ options, activeIndex, selectedPath, initialS
     // Measure the available slot so rounding the viewport cannot feed back into
     // its own measurement. Whole rows fit at both edges when scrolling settles.
     const slot = viewport.parentElement!;
-    const measure = () => setVisibleRows(Math.floor(slot.clientHeight / DIRECTORY_ROW_HEIGHT));
+    const ruler = rulerRef.current!;
+    let height = DIRECTORY_ROW_REM * 16;
+    const measure = (entries: ResizeObserverEntry[] = []) => {
+      height = entries.find(entry => entry.target === ruler)?.contentRect.height || height;
+      setRowHeight(height);
+      setVisibleRows(Math.floor(slot.clientHeight / height));
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(slot);
+    observer.observe(ruler);
     return () => observer.disconnect();
   }, []);
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
     viewport.scrollTop = initialScrollTop;
-    setFirstRow(Math.floor(viewport.scrollTop / DIRECTORY_ROW_HEIGHT));
   }, [options, initialScrollTop, visitRevision]);
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
-    if (!viewport || activeIndex === null) return;
-    const top = activeIndex * DIRECTORY_ROW_HEIGHT;
-    const bottom = top + DIRECTORY_ROW_HEIGHT;
-    if (top < viewport.scrollTop) viewport.scrollTop = top;
-    else if (bottom > viewport.scrollTop + viewport.clientHeight) viewport.scrollTop = Math.max(0, bottom - viewport.clientHeight);
-    setFirstRow(Math.floor(viewport.scrollTop / DIRECTORY_ROW_HEIGHT));
-  }, [activeIndex, visibleRows, options]);
+    if (!viewport) return;
+    if (activeIndex !== null) {
+      const top = activeIndex * rowHeight;
+      const bottom = top + rowHeight;
+      if (top < viewport.scrollTop) viewport.scrollTop = top;
+      else if (bottom > viewport.scrollTop + viewport.clientHeight) viewport.scrollTop = Math.max(0, bottom - viewport.clientHeight);
+    }
+    setFirstRow(Math.floor(viewport.scrollTop / rowHeight));
+  }, [activeIndex, visibleRows, options, rowHeight, initialScrollTop, visitRevision]);
   const start = Math.max(0, firstRow - DIRECTORY_OVERSCAN);
   const end = Math.min(options.length, firstRow + visibleRows + DIRECTORY_OVERSCAN);
   // Proximity snapping allows jumps to rows before their virtual DOM mounts.
   return (
     <div className="flex h-full min-h-0 min-w-0 shrink-0 flex-col justify-center" style={style}>
-    <div {...props} ref={viewportRef} className={cn("snap-y snap-proximity", className)} style={{ height: options.length ? visibleRows * DIRECTORY_ROW_HEIGHT : "100%" }} onScroll={event => setFirstRow(Math.floor(event.currentTarget.scrollTop / DIRECTORY_ROW_HEIGHT))}>
-      <SidebarSelectionHighlight role="presentation" className="relative" style={{ height: options.length * DIRECTORY_ROW_HEIGHT }}
+    <span ref={rulerRef} aria-hidden="true" className="invisible absolute w-0" style={{ height: `${DIRECTORY_ROW_REM}rem` }} />
+    <div {...props} ref={viewportRef} aria-busy={loading} className={cn("snap-y snap-proximity", className)} style={{ height: options.length ? visibleRows * rowHeight : "100%" }} onScroll={event => setFirstRow(Math.floor(event.currentTarget.scrollTop / rowHeight))}>
+      <SidebarSelectionHighlight role="presentation" className="relative" style={{ height: options.length * rowHeight }}
         scope="workspace-directory" activeId={activeIndex === null ? selectedPath : options[activeIndex]?.path ?? null}
         targetSelector={activeIndex === null ? '[aria-selected="true"]' : '[data-keyboard-active]'}>
         {options.slice(start, end).map((option, offset) => {
           const index = start + offset;
-          return <div key={`${option.kind}-${option.path}`} role="presentation" className="absolute inset-x-0 snap-start" style={{ top: index * DIRECTORY_ROW_HEIGHT }}>
+          return <div key={`${option.kind}-${option.path}`} role="presentation" className="absolute inset-x-0 snap-start" style={{ top: index * rowHeight, height: rowHeight }}>
             {renderOption(option, index)}
           </div>;
         })}
       </SidebarSelectionHighlight>
+      {loading && <WorkspaceDirectorySkeleton rows={Math.max(1, visibleRows)} rowHeight={rowHeight} />}
       {children}
     </div>
     </div>
   );
 }
 
-function WorkspaceDirectorySkeleton() {
+function WorkspaceDirectorySkeleton({ rows, rowHeight }: { rows: number; rowHeight: number }) {
   const { t } = useTranslation();
-  const viewportRef = useRef<HTMLDivElement>(null);
-  const [rows, setRows] = useState(1);
-  useLayoutEffect(() => {
-    const viewport = viewportRef.current;
-    if (!viewport) return;
-    const measure = () => setRows(Math.max(1, Math.floor(viewport.clientHeight / DIRECTORY_ROW_HEIGHT)));
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(viewport);
-    return () => observer.disconnect();
-  }, []);
   const widths = ["64%", "78%", "52%", "70%", "60%", "74%"];
   return (
-    <div ref={viewportRef} role="status" aria-label={t("workspace.picker.loading")} className="workspace-directory-loading flex h-full flex-col justify-center">
+    <div role="status" aria-label={t("workspace.picker.loading")} className="workspace-directory-loading flex h-full flex-col justify-center">
       <span className="sr-only">{t("workspace.picker.loading")}</span>
       <div aria-hidden="true">
         {Array.from({ length: rows }, (_, index) => (
-          <div key={index} className="flex h-11 items-center px-3 py-2">
+          <div key={index} className="flex items-center px-3 py-2" style={{ height: rowHeight }}>
             <span className="h-3.5 rounded-control bg-foreground/[0.055]" style={{ width: widths[index % widths.length] }} />
           </div>
         ))}
@@ -269,7 +287,10 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
   const displayedAncestors = previewingPath ? [] : previousColumns;
   const currentColumnIndex = displayedAncestors.length;
   const columnCount = Math.min(visibleColumns, currentColumnIndex + 1);
-  const folderQuery = editingPath ? "" : filterQuery.trim();
+  const filterInput = useRef<HTMLInputElement>(null);
+  const filter = useSettledSearch(filterQuery);
+  const folderQuery = editingPath ? "" : filter.query.trim();
+  const filterPending = !editingPath && filter.pending;
 
   useEffect(() => {
     pickerSession.current += 1;
@@ -300,6 +321,7 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
     if (!open || !canBrowse || !directoryCache) return;
     setDirectoryError(null);
     if (!requestedPath || editingPath && !absoluteDraft) { setDirectory(null); setLoading(false); return; }
+    if (filterPending) { setLoading(true); setDirectory(null); return; }
     let active = true;
     const apply = (result: WorkspaceDirectoriesPayload) => {
       if (!active) return;
@@ -309,14 +331,14 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
     if (cached) { apply(cached); return; }
     setLoading(true);
     setDirectory(null);
-    const typing = !!folderQuery || editingPath && !/[\\/]$/.test(pathDraft);
+    const typing = editingPath && !/[\\/]$/.test(pathDraft);
     const timer = window.setTimeout(() => {
       directoryCache.load(requestedPath, folderQuery, showHidden, true).then(apply).catch((err: Error) => {
         if (active) { setDirectoryError(err.message); setLoading(false); }
       });
     }, typing ? 150 : 0);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [open, canBrowse, directoryCache, requestedPath, folderQuery, showHidden, revision, absoluteDraft, pathDraft, editingPath]);
+  }, [open, canBrowse, directoryCache, requestedPath, folderQuery, filterPending, showHidden, revision, absoluteDraft, pathDraft, editingPath]);
 
   useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
   useEffect(() => {
@@ -546,7 +568,12 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
   const hostLabel = <>
     <span className="relative flex shrink-0">
       <Laptop className="size-4 text-muted-foreground" />
-      {hostOnline && <span className="absolute -bottom-px -right-px flex rounded-full ring-[1.5px] ring-muted"><HostConnectionStatus state="open" compact /></span>}
+      {hostOnline && <span className="absolute bottom-[1px] right-[0.5px] flex">
+        <span role="status" title={t("connection.open")} className="inline-flex">
+          <span aria-hidden className="h-[5px] w-[5px] rounded-full bg-emerald-500 ring-[1.5px] ring-muted" />
+          <span className="sr-only">{t("connection.open")}</span>
+        </span>
+      </span>}
     </span>
     <span className="truncate">{hostName}</span>
   </>;
@@ -615,10 +642,7 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
 
   const filterToolbar = canBrowse && !(compact && editingPath) && (compact || !atComputer) && <div className={cn("flex shrink-0 items-center gap-2", compact ? "bg-muted px-[var(--picker-toolbar-inset)] pb-2.5 pt-0" : "w-56 max-w-[40%]")}>
     {compact && <Button variant="ghost" size="sm" aria-expanded={showLocations} onClick={() => setShowLocations(value => !value)} className={cn("h-10 shrink-0 gap-1.5 rounded-[var(--picker-field-radius)] px-2.5 text-[13px] leading-5", showLocations ? "bg-foreground/[0.08] font-medium text-foreground" : "bg-background/70 text-muted-foreground hover:text-foreground")}><Star className="h-3.5 w-3.5" />{t("workspace.picker.shortcuts")}</Button>}
-    {!atComputer && <div className="relative min-w-0 flex-1">
-      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-      <SearchInput aria-label={t("workspace.picker.filter")} placeholder={t("workspace.picker.filter")} value={filterQuery} disabled={pickingFolder || editingPath || compact && showLocations} onChange={event => { setFilterQuery(event.target.value); setActiveIndex(0); setActiveColumn(currentColumnIndex); setHighlightActive(false); }} className={cn("rounded-[var(--picker-field-radius)] border-transparent bg-background/80 pl-8 text-[16px] leading-5 shadow-none sm:h-9 sm:text-[13px]", compact && "h-10")} />
-    </div>}
+    {!atComputer && <IconSearchField inputRef={filterInput} {...filter.inputProps} placeholder={t("workspace.picker.filter")} value={filterQuery} disabled={pickingFolder || editingPath || compact && showLocations} onChange={event => { setFilterQuery(event.target.value); setActiveIndex(0); setActiveColumn(currentColumnIndex); setHighlightActive(false); }} onClear={() => { setFilterQuery(""); setActiveIndex(0); setActiveColumn(currentColumnIndex); setHighlightActive(false); filterInput.current?.focus(); }} className={cn("rounded-[var(--picker-field-radius)] border-transparent bg-background/80 text-[16px] leading-5 shadow-none sm:h-9 sm:text-[13px]", compact && "h-10")} />}
   </div>;
 
   if (!visible || !defaultScope || !onChange) return null;
@@ -710,7 +734,7 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
             {(!compact || showLocations || !canBrowse) && <nav aria-label={t("workspace.picker.shortcuts")}
               className={cn("sidebar-scrollbar flex shrink-0 flex-col overflow-auto bg-muted p-2", compact && canBrowse ? "w-full px-[var(--picker-toolbar-inset)]" : compact && !canBrowse ? "max-h-[45%] w-full px-[var(--picker-toolbar-inset)]" : "w-[var(--picker-sidebar-width)]")}>
               {hostName && (browseHostRoot
-                ? <Button size="sm" variant="ghost" title={`${hostName} · /`} disabled={pickingFolder} aria-current={currentPath === "/" ? "location" : undefined}
+                ? <Button size="sm" variant="ghost" title={`${hostName} (/)`} disabled={pickingFolder} aria-current={currentPath === "/" ? "location" : undefined}
                     onClick={() => navigate("/")} className={cn(PLACE_BUTTON_CLASS, "font-medium")}>
                     {hostLabel}<ChevronRight className="ml-auto size-3.5 shrink-0 text-muted-foreground" />
                   </Button>
@@ -750,10 +774,11 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
               </SidebarSelectionHighlight>
             </nav>}
             <div className={cn("mr-[var(--picker-toolbar-inset)] flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[var(--picker-field-radius)] bg-[#fcfcfc] dark:bg-muted", compact && "ml-[var(--picker-toolbar-inset)]", compact && showLocations && canBrowse && "hidden")}>
+            <SearchSummary query={folderQuery} pending={filter.pending || loading || !!displayedError || !atComputer && !directory} count={options.length} />
             {atComputer && <h3 className="shrink-0 px-5 pb-1 pt-4 text-xs font-medium text-muted-foreground">{t("workspace.picker.drives")}</h3>}
             <div ref={attachColumns} data-workspace-columns className="sidebar-scrollbar flex flex-1 min-h-0 min-w-0 overflow-x-auto overscroll-x-contain">
               {columns.map((column, columnIndex) => (!compact || columnIndex === currentColumnIndex) && <WorkspaceDirectoryColumn key={columnIndex} options={column.options} selectedPath={column.selectedPath} initialScrollTop={previewingPath ? 0 : currentVisit.scrollTops[columnIndex] ?? 0} visitRevision={history.revision} activeIndex={highlightActive && columnIndex === activeColumn ? activeOption : null}
-                id={`${optionsId}-${columnIndex}`} data-workspace-column={columnIndex} data-current-directory={columnIndex === currentColumnIndex ? "" : undefined} role="listbox" tabIndex={0} aria-activedescendant={highlightActive && columnIndex === activeColumn && column.options.length ? `${optionsId}-${columnIndex}-${activeOption}` : undefined} aria-label={atComputer ? computerLabel : column.path || t("thread.composer.workspace.projectAria")} aria-busy={columnIndex === currentColumnIndex && loading} style={{ width: `${compact ? 100 : 100 / columnCount}%` }} className="sidebar-scrollbar relative min-w-0 shrink-0 overflow-x-hidden overflow-y-auto px-2 outline-none [scrollbar-gutter:stable] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
+                id={`${optionsId}-${columnIndex}`} data-workspace-column={columnIndex} data-current-directory={columnIndex === currentColumnIndex ? "" : undefined} role="listbox" tabIndex={0} aria-activedescendant={highlightActive && columnIndex === activeColumn && column.options.length ? `${optionsId}-${columnIndex}-${activeOption}` : undefined} aria-label={atComputer ? computerLabel : column.path || t("thread.composer.workspace.projectAria")} loading={columnIndex === currentColumnIndex && loading} style={{ width: `${compact ? 100 : 100 / columnCount}%` }} className="sidebar-scrollbar relative min-w-0 shrink-0 overflow-x-hidden overflow-y-scroll px-2 outline-none [scrollbar-gutter:stable] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
                 onFocus={event => { if (event.target === event.currentTarget) { setActiveColumn(columnIndex); setActiveIndex(0); } }}
                 onKeyDown={event => {
                   if (event.target !== event.currentTarget || event.altKey || event.metaKey || event.ctrlKey || pickingFolder) return;
@@ -769,22 +794,29 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
                     event.preventDefault(); activate(column.options[Math.min(activeIndex, count - 1)], columnIndex);
                   }
                 }}
-                renderOption={(option, index) => <div role="presentation" className={cn("workspace-picker-row", SIDEBAR_SELECTION_ITEM_CLASS)} data-keyboard-active={highlightActive && columnIndex === activeColumn && index === activeOption ? "" : undefined}>
+                renderOption={(option, index) => <div role="presentation" className={cn("workspace-picker-row h-full", SIDEBAR_SELECTION_ITEM_CLASS)} data-keyboard-active={highlightActive && columnIndex === activeColumn && index === activeOption ? "" : undefined}>
                   <button id={`${optionsId}-${columnIndex}-${index}`} type="button" role="option" tabIndex={-1} aria-label={option.kind === "drive" ? undefined : option.path} aria-selected={sameWorkspacePath(column.selectedPath, option.path)} aria-posinset={index + 1} aria-setsize={column.options.length} disabled={pickingFolder}
                     onPointerMove={() => { setHighlightActive(false); setActiveColumn(columnIndex); setActiveIndex(index); }}
                     onMouseDown={event => event.preventDefault()} onClick={() => activate(option, columnIndex)}
-                    className={cn(floatingItemClassName, floatingItemFocusClassName, "flex min-h-11 w-full min-w-0 items-center gap-2 px-3 py-2 text-left hover:bg-foreground/[0.055] dark:hover:bg-white/[0.08] disabled:opacity-50", canFavorite && "pr-12",
+                    className={cn(floatingItemClassName, floatingItemFocusClassName, "flex h-full min-h-0 w-full min-w-0 items-center gap-2 px-3 py-2 text-left hover:bg-foreground/[0.055] dark:hover:bg-white/[0.08] disabled:opacity-50", canFavorite && "pr-12",
                       sameWorkspacePath(column.selectedPath, option.path) && "font-medium text-foreground hover:bg-transparent dark:hover:bg-transparent focus:bg-transparent dark:focus:bg-transparent")}>
                     {option.kind === "drive" ? <HardDrive className="size-4 shrink-0 text-muted-foreground" /> : <WorkspaceIcon className="size-4 shrink-0 text-muted-foreground" />}
                     {option.kind === "drive" ? <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                      <bdi className="truncate font-medium">{option.name}</bdi><bdi className="shrink-0 text-xs text-muted-foreground" dir="ltr">({option.path.slice(0, 2)})</bdi>
-                    </span> : option.kind === "manual" ? <WorkspacePickerPath path={option.path} /> : <span className="min-w-0 flex-1 truncate">{option.name}</span>}
+                      <bdi className="truncate font-medium"><SearchMark text={option.name} query={folderQuery} /></bdi><bdi className="shrink-0 text-xs text-muted-foreground" dir="ltr">({option.path.slice(0, 2)})</bdi>
+                    </span> : option.kind === "manual" ? <WorkspacePickerPath path={option.path} /> : <span className="min-w-0 flex-1 truncate"><SearchMark text={option.name} query={columnIndex === currentColumnIndex ? folderQuery : ""} /></span>}
                     {sameWorkspacePath(option.path, scope?.project_path ?? defaultScope.project_path) && <Check className="h-4 w-4 shrink-0 text-muted-foreground" />}
                   </button>
                   {option.kind !== "drive" && favoriteButton(option.path)}
               </div>}>
-              {columnIndex === currentColumnIndex && loading && <WorkspaceDirectorySkeleton />}
-              {columnIndex === currentColumnIndex && canBrowse && !loading && (atComputer || directory) && !column.options.length && !displayedError && <div role="status" className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-4 py-10 text-center text-xs leading-4 text-muted-foreground"><FolderSearch className="h-6 w-6 opacity-50" /><p>{t(atComputer ? "workspace.picker.noDrives" : folderQuery || directory?.partial ? "workspace.picker.noMatches" : "workspace.picker.empty")}</p></div>}
+              {columnIndex === currentColumnIndex && canBrowse && !loading && (atComputer || directory) && !column.options.length && !displayedError && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-4 py-10 text-center text-xs leading-4 text-muted-foreground">
+                  <FolderSearch className="h-6 w-6 opacity-50" />
+                  <p>{t(folderQuery ? "workspace.picker.noMatches" : atComputer ? "workspace.picker.noDrives" : directory?.partial ? "workspace.picker.noMatches" : "workspace.picker.empty")}</p>
+                  {!filterQuery && directory?.parent ? (
+                    <button type="button" className="min-h-12 underline" onClick={() => navigate(directory.parent!)}>{directory.parent}</button>
+                  ) : null}
+                </div>
+              )}
               {columnIndex === currentColumnIndex && directory?.truncated && <p className="px-3 py-2 text-xs leading-4 text-muted-foreground">{t("workspace.picker.truncated")}</p>}
               {columnIndex === currentColumnIndex && displayedError && <div className="px-3 py-3"><p id={errorId} role="alert" className="text-xs leading-5 text-destructive">{displayedError}</p>{directoryError && <Button variant="ghost" size="sm" onClick={() => setRevision(value => value + 1)} className="mt-2 text-[13px] leading-5">{t("workspace.picker.retry")}</Button>}</div>}
               </WorkspaceDirectoryColumn>)}
@@ -864,12 +896,18 @@ export function WorkspaceAccessMenu({
                 onPointerDown={() => { restoreTriggerFocus.current = false; }}
                 onKeyDown={() => { restoreTriggerFocus.current = true; }}
                 className={cn(
-                  "thread-composer-access touch-target inline-flex h-7 min-w-0 max-w-full shrink items-center gap-1.5 rounded-md px-2 text-[12px] font-medium outline-none transition-colors motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-55 sm:h-8",
-                  isFull ? "text-orange-600 hover:text-orange-700 dark:text-orange-300 dark:hover:text-orange-200" : "text-muted-foreground hover:text-foreground",
+                  "thread-composer-access touch-target inline-flex h-7 min-w-0 max-w-full shrink items-center gap-1.5 rounded-md px-1.5 text-[12px] font-medium outline-none transition-colors motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-55 sm:h-8",
+                  isFull
+                    ? cn("text-orange-600 hover:text-orange-700 dark:text-orange-300 dark:hover:text-orange-200", open && "text-orange-700 dark:text-orange-200")
+                    : cn("text-muted-foreground hover:text-foreground", open && "text-foreground"),
                 )}>
-                <AccessIcon className="h-3.5 w-3.5 shrink-0" />
-                <span className="min-w-0 truncate">{label}</span>
-                <ChevronDown className="h-3 w-3 shrink-0" aria-hidden />
+                <BlurMorph contentKey={scope.access_mode} variant="icon" className="shrink-0">
+                  <AccessIcon className="h-3.5 w-3.5 shrink-0" />
+                </BlurMorph>
+                <BlurMorph contentKey={scope.access_mode} className="min-w-0 max-w-full justify-start">
+                  <span className="min-w-0 truncate">{label}</span>
+                </BlurMorph>
+                <ChevronRight className={cn("h-3 w-3 shrink-0 opacity-75 transition-transform duration-150 ease-out motion-reduce:transition-none", open && "-rotate-90")} aria-hidden />
                 <span id={descriptionId} className="sr-only">{description}</span>
               </button>
             </DropdownMenuTrigger>
@@ -885,18 +923,27 @@ export function WorkspaceAccessMenu({
         onEscapeKeyDown={() => { restoreTriggerFocus.current = true; }}
         onPointerDownOutside={() => { restoreTriggerFocus.current = false; }}
         onCloseAutoFocus={event => { if (!restoreTriggerFocus.current) event.preventDefault(); }}
-        className="w-max min-w-[13rem] max-w-[calc(100vw-2rem)]">
+        className="w-72 max-w-[calc(100vw-2rem)]">
         {(["restricted", "full"] as const).map(mode => {
           const full = mode === "full";
           const optionLabel = t(full ? "thread.composer.workspace.full" : "thread.composer.workspace.default");
+          const optionDescription = t(full ? "thread.composer.workspace.fullDescription" : "thread.composer.workspace.defaultDescription");
+          const optionDescriptionId = `${descriptionId}-${mode}`;
           const OptionIcon = full ? FullAccessIcon : RestrictedAccessIcon;
-          return <DropdownMenuItem key={mode} role="menuitemradio" aria-checked={scope.access_mode === mode} aria-label={optionLabel}
-            className="touch-target gap-2.5"
+          const selected = scope.access_mode === mode;
+          return <DropdownMenuItem key={mode} role="menuitemradio" aria-checked={selected} aria-label={optionLabel}
+            aria-describedby={optionDescriptionId}
+            className="touch-target flex-col items-stretch gap-0.5 py-2"
             onSelect={() => { if (!disabled && scope.access_mode !== mode) onChange?.(scopeWithAccessMode(scope, mode)); }}>
-            <OptionIcon className={full ? "text-orange-600 dark:text-orange-300" : undefined} />
-            <span className="min-w-0 flex-1">{optionLabel}</span>
-            <span aria-hidden className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-              {scope.access_mode === mode && <Check className={cn("h-3.5 w-3.5", full && "text-orange-600 dark:text-orange-300")} />}
+            <span className="flex items-center gap-2">
+              <OptionIcon className={cn("h-3.5 w-3.5 shrink-0", full && "text-orange-600 dark:text-orange-300")} aria-hidden />
+              <span className={cn("min-w-0 flex-1 font-medium", selected && "text-foreground")}>{optionLabel}</span>
+              <span aria-hidden className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                {selected && <Check className={cn("h-3.5 w-3.5", full && "text-orange-600 dark:text-orange-300")} />}
+              </span>
+            </span>
+            <span id={optionDescriptionId} className="ps-[1.375rem] text-caption leading-4 text-muted-foreground">
+              {optionDescription}
             </span>
           </DropdownMenuItem>;
         })}

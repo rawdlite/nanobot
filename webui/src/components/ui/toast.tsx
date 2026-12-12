@@ -1,7 +1,12 @@
-import { Check, ChevronDown, Trash2, TriangleAlert } from "@/icons";
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Check, ChevronDown, Info, Trash2, TriangleAlert, type IconComponent } from "@/icons";
+import { createContext, isValidElement, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from "react";
+
+import { motion } from "motion/react";
+import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
+import { MOTION_SPRINGS } from "@/components/ui/motion-presets";
+import { BlurMorph } from "@/components/ui/motion-primitives";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useThreadVisibility } from "@/hooks/useThreadVisibility";
 import "./toast.css";
@@ -18,12 +23,16 @@ type ToastAction = {
   label: string;
   run: () => void | ToastNotice;
   tone?: "default" | "destructive";
+  disabled?: boolean;
 };
 
 export type ToastNotice = {
+  statusId?: string;
+  icon?: IconComponent | ReactElement;
+  iconClassName?: string;
   message: string;
   detail?: string;
-  tone: "success" | "error" | "pending";
+  tone: "success" | "error" | "pending" | "info";
   dedupeKey?: string;
   persistent?: boolean;
   details?: {
@@ -106,20 +115,23 @@ function ToastCard({ notice, step, paused, unavailable, onAction, onSecondaryAct
   onFocusChange?: (focused: boolean) => void;
 }) {
   const { collisionBoundary } = useContext(ToastHostContext);
-  const { message, detail, tone, persistent, details, action, secondaryAction } = notice;
+  const { statusId, icon, iconClassName, message, detail, tone, persistent, details, action, secondaryAction } = notice;
   const [detailsOpen, setDetailsOpen] = useState(false);
   useEffect(() => {
     if (!details || unavailable) setDetailsOpen(false);
   }, [details, unavailable]);
-  const Icon = tone === "error" ? TriangleAlert : tone === "pending" ? Trash2 : Check;
+  const customIcon = isValidElement(icon) ? icon : null;
+  const Icon: IconComponent = !icon || isValidElement(icon)
+    ? (tone === "error" ? TriangleAlert : tone === "pending" ? Trash2 : tone === "info" ? Info : Check)
+    : icon as IconComponent;
   const hasActions = Boolean(action || secondaryAction);
   const interactive = Boolean(hasActions || details);
-  const recoveryPair = persistent && tone === "error" && !details && action && secondaryAction;
+  const recoveryPair = persistent && !details && action && secondaryAction;
   return (
     <Popover open={Boolean(details) && detailsOpen} onOpenChange={setDetailsOpen}>
       <PopoverAnchor asChild>
         <div
-          className={`toast-card isolate relative flex min-h-10 max-w-full items-center gap-2 ${interactive ? "py-1 pl-3.5 pr-1.5" : "px-3.5 py-1"}${interactive ? " pointer-events-auto" : ""}`}
+          className={`toast-card isolate relative flex min-h-10 max-w-full items-center gap-2 ${interactive ? "py-1 ps-3.5 pe-1.5" : "py-1 ps-3 pe-4"}${interactive ? " pointer-events-auto" : ""}`}
           style={{
             "--toast-duration": `${toastDurationMs(notice)}ms`,
             "--toast-play-state": paused ? "paused" : "running",
@@ -130,11 +142,16 @@ function ToastCard({ notice, step, paused, unavailable, onAction, onSecondaryAct
           onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) onFocusChange?.(false); }}
           data-toast-tone={tone}
           data-toast-timed={persistent ? "false" : "true"}
+          data-toast-has-action={action ? "true" : undefined}
         >
-          <Icon aria-hidden="true" size={15} className="shrink-0" />
-          <div role={tone === "error" ? "alert" : "status"} className="min-w-0 truncate text-sm leading-5">
-            <span className={detail ? "text-muted-foreground" : "font-medium"}>{message}</span>
-            {detail && <><span className="inline-block w-1.5"> </span><span className="font-medium">{detail}</span></>}
+          <BlurMorph contentKey={`${tone}-${step}`} variant="icon" className="shrink-0">
+            {customIcon ?? <Icon aria-hidden="true" size={15} className={`shrink-0${iconClassName ? ` ${iconClassName}` : ""}`} />}
+          </BlurMorph>
+          <div id={statusId} role={tone === "error" ? "alert" : "status"} className="min-w-0 truncate text-sm leading-5">
+            <span key={step} className={step > 0 ? "toast-step-update" : undefined}>
+              <span className={detail ? "text-muted-foreground" : "font-medium"}>{message}</span>
+              {detail && <><span className="inline-block w-1.5"> </span><span className="font-medium">{detail}</span></>}
+            </span>
           </div>
           {details && (
             <PopoverTrigger asChild>
@@ -142,11 +159,11 @@ function ToastCard({ notice, step, paused, unavailable, onAction, onSecondaryAct
                 type="button"
                 variant="ghost"
                 size="sm"
-                className="h-7 shrink-0 gap-1 rounded-full bg-muted/65 px-2.5 text-sm font-medium leading-5 tabular-nums text-foreground/85 hover:bg-muted hover:text-foreground data-[state=open]:bg-muted data-[state=open]:text-foreground"
+                className="h-7 shrink-0 gap-1 rounded-full bg-muted/65 ps-3 pe-2 text-sm font-medium leading-5 tabular-nums text-foreground/85 hover:bg-muted hover:text-foreground data-[state=open]:bg-muted data-[state=open]:text-foreground"
               >
                 <span>{details.label}</span>
                 <ChevronDown
-                  className={`h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 ${detailsOpen ? "rotate-180" : ""}`}
+                  className={`h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none ${detailsOpen ? "rotate-180" : ""}`}
                   aria-hidden="true"
                 />
               </Button>
@@ -156,7 +173,7 @@ function ToastCard({ notice, step, paused, unavailable, onAction, onSecondaryAct
             <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-border/80" />
           )}
           {hasActions && (
-            <div className={`flex shrink-0 items-center${details ? "" : " -ms-1"} ${recoveryPair ? "toast-recovery-actions" : "gap-0.5"}`}>
+            <div className={`flex max-w-full shrink-0 flex-wrap items-center justify-end${details ? "" : " -ms-1"} ${recoveryPair ? "toast-recovery-actions" : "gap-0.5"}`}>
               {secondaryAction && (
                 <Button
                   key={`secondary-${step}`}
@@ -164,7 +181,7 @@ function ToastCard({ notice, step, paused, unavailable, onAction, onSecondaryAct
                   variant="ghost"
                   size="sm"
                   onClick={onSecondaryAction}
-                  className="h-7 shrink-0 rounded-full px-2.5 text-sm leading-5 text-muted-foreground hover:text-foreground"
+                  className="h-auto min-h-7 max-w-full shrink-0 whitespace-normal rounded-full px-3 py-1 text-left text-sm leading-5 text-muted-foreground hover:text-foreground"
                 >
                   {secondaryAction.label}
                 </Button>
@@ -175,10 +192,11 @@ function ToastCard({ notice, step, paused, unavailable, onAction, onSecondaryAct
                   type="button"
                   variant="ghost"
                   size="sm"
+                  disabled={action.disabled}
                   onClick={onAction}
                   className={action.tone === "destructive"
-                    ? "h-7 shrink-0 rounded-full px-2.5 text-sm font-medium leading-5 text-destructive hover:bg-destructive/10 hover:text-destructive"
-                    : "h-7 shrink-0 rounded-full px-2.5 text-sm font-medium leading-5 text-content-link hover:text-content-link-hover"}
+                    ? "h-auto min-h-7 max-w-full shrink-0 whitespace-normal rounded-full px-3 py-1 text-left text-sm font-medium leading-5 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    : "h-auto min-h-7 max-w-full shrink-0 whitespace-normal rounded-full px-3 py-1 text-left text-sm font-medium leading-5 text-content-link hover:text-content-link-hover"}
                 >
                   {action.label}
                 </Button>
@@ -214,7 +232,9 @@ function TimedToast({ entry, finish, update, dismiss }: {
   const { unavailable } = useContext(ToastHostContext);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const persistent = Boolean(entry.persistent);
+  const { t } = useTranslation();
+  const persistent = entry.tone === "error" || Boolean(entry.persistent);
+  const secondaryAction = entry.secondaryAction ?? (entry.tone === "error" ? { label: t("common.dismiss") } : undefined);
   const paused = persistent || unavailable || hovered || focused;
   const remaining = useRef(toastDurationMs(entry));
   useLayoutEffect(() => {
@@ -242,7 +262,7 @@ function TimedToast({ entry, finish, update, dismiss }: {
   }), [dismiss, entry, update]);
 
   const details = entry.details && { label: entry.details.label, render: () => entry.details?.render(controller) };
-  return <ToastCard notice={{ ...entry, details }} step={entry.step} paused={paused} unavailable={unavailable}
+  return <ToastCard notice={{ ...entry, persistent, details, secondaryAction }} step={entry.step} paused={paused} unavailable={unavailable}
     onAction={() => finish(entry, "action")}
     onSecondaryAction={() => finish(entry, "secondary")}
     onHoverChange={!persistent && entry.action ? setHovered : undefined}
@@ -250,13 +270,21 @@ function TimedToast({ entry, finish, update, dismiss }: {
 }
 
 /** A state-owned decision: it leaves the viewport when its owner unmounts, never on a timer. */
-export function PersistentToast({ details, ...notice }: Pick<ToastNotice, "message" | "tone" | "action" | "secondaryAction"> & {
+export function PersistentToast({ details, ...notice }: Pick<ToastNotice, "statusId" | "icon" | "iconClassName" | "message" | "detail" | "tone" | "action" | "secondaryAction"> & {
   details?: { label: string; content: ReactNode };
 }) {
   const { unavailable } = useContext(ToastHostContext);
   return <ToastCard notice={{ ...notice, persistent: true, details: details && { label: details.label, render: () => details.content } }}
     step={0} paused unavailable={unavailable}
     onAction={() => notice.action?.run()} onSecondaryAction={() => notice.secondaryAction?.run?.()} />;
+}
+
+// Repeated plain errors need only one alert. Recovery callbacks need an explicit
+// identity; never merge time-limited Undo or notices with expiry side effects.
+function canCoalesce(notice: ToastNotice) {
+  if (notice.onExpire) return false;
+  if (notice.dedupeKey) return notice.tone === "error" || !notice.action || notice.persistent;
+  return notice.tone === "error" && !notice.action && !notice.secondaryAction && !notice.details;
 }
 
 export function ToastProvider({ children, scopeKey }: { children: ReactNode; scopeKey?: string | null }) {
@@ -277,9 +305,11 @@ export function ToastProvider({ children, scopeKey }: { children: ReactNode; sco
     publish();
   }, [live]);
   const show = useCallback((notice: ToastNotice): ToastController => {
-    if (notice.dedupeKey && !notice.onExpire && (!notice.action || notice.persistent)) {
+    if (canCoalesce(notice)) {
       for (const [id, entry] of live) {
-        if (entry.dedupeKey === notice.dedupeKey && !entry.onExpire && (!entry.action || entry.persistent)) live.delete(id);
+        if (!canCoalesce(entry)) continue;
+        if (notice.dedupeKey ? entry.dedupeKey === notice.dedupeKey
+          : !entry.dedupeKey && entry.message === notice.message && entry.detail === notice.detail) live.delete(id);
       }
     }
     const entry = { ...notice, id: ++nextId.current, step: 0 };
@@ -305,7 +335,14 @@ export function ToastProvider({ children, scopeKey }: { children: ReactNode; sco
     else if (reason === "expired") current.onExpire?.();
   }, [live]);
   const cards = [...live.values()].map((entry) => (
-    <TimedToast key={entry.id} entry={entry} finish={finish} update={update} dismiss={dismiss} />
+    <motion.div
+      key={entry.id}
+      layout="position"
+      transition={MOTION_SPRINGS.smooth}
+      className="max-w-full"
+    >
+      <TimedToast entry={entry} finish={finish} update={update} dismiss={dismiss} />
+    </motion.div>
   ));
   return <ToastContext.Provider value={show}>
     {scopeKey === undefined ? <>{children}<ToastViewport>{cards}</ToastViewport></>

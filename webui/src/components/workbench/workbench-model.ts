@@ -7,7 +7,6 @@ import type {
 export type {
   WorkbenchLayout,
   WorkbenchState,
-  WorkbenchTabState,
 } from "@/lib/types";
 
 export const MAX_WORKBENCH_PANES = 4;
@@ -93,13 +92,10 @@ function availableStandaloneTabKey(
   return `${base}:${suffix}`;
 }
 
-function defaultWorkbenchTab(
-  paneKey: string,
-  title: string | null = null,
-): WorkbenchTabState {
+function defaultWorkbenchTab(paneKey: string): WorkbenchTabState {
   return {
     explicit: false,
-    title: normalizeTitle(title),
+    title: null,
     paneKeys: [paneKey],
     layoutPaneKeys: [paneKey],
     layout: "columns",

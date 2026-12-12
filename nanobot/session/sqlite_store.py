@@ -7,14 +7,15 @@ import threading
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import CancelledError
 from contextlib import closing, contextmanager, suppress
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeVar, cast
 from uuid import uuid4
 
 from nanobot.providers.base import ProviderConversationState
-from nanobot.session import sqlite_archive
-from nanobot.session.display_history import HistoryFact, HistoryImport, HistoryKind, HistoryReader
+from nanobot.session import sqlite_archive, sqlite_catalog
+from nanobot.session.display_history import HistoryFact, HistoryKind, HistoryReader
 from nanobot.session.history_graph import history_record_size
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.manager import (
@@ -28,7 +29,7 @@ from nanobot.session.manager import (
 )
 from nanobot.session.model_selection import SESSION_MODEL_KEYS, SessionModelPreset
 from nanobot.session.summary import is_summary_checkpoint
-from nanobot.session.types import CONVERSATION, PARENT_SESSION_KEY, SESSION_TYPE_KEY
+from nanobot.session.types import PARENT_SESSION_KEY, SESSION_TYPE_KEY
 
 _CHECKPOINT = "runtime_checkpoint"
 _INPUTS = ("pending_user_followups",)
@@ -230,6 +231,9 @@ class SqliteSessionStore:
             connection.create_function("archive_decode", 1, sqlite_archive.inflate, deterministic=True)
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("PRAGMA synchronous = FULL")
+            connection.execute("PRAGMA cache_size = -64000")
+            connection.execute("PRAGMA temp_store = MEMORY")
+            connection.execute("PRAGMA mmap_size = 268435456")
         except BaseException:
             connection.close()
             raise
@@ -270,10 +274,8 @@ class SqliteSessionStore:
             if owned:
                 connection.close()
 
-    # TODO(0.5.0): Remove JSONL import and backup finalization; retain throughout 0.4.x.
-    def initialize(self, workspace: Path) -> None:
-        """Upgrade the schema and import legacy sessions in one atomic transaction."""
-        workspace = workspace.expanduser().resolve(strict=False)
+    def initialize(self) -> None:
+        """Initialize or upgrade the SQLite schema."""
         # WAL is persistent and must be enabled outside a transaction.
         if self.path.is_symlink():
             raise RuntimeError("session database must not be a symlink")
@@ -299,22 +301,20 @@ class SqliteSessionStore:
             for target, migrate in enumerate(_SCHEMA_MIGRATIONS[version:], start=version + 1):
                 migrate(db)
                 db.execute(f"PRAGMA user_version = {target}")
-            marker = db.execute(
-                "SELECT value FROM storage_meta WHERE key='jsonl_import'"
-            ).fetchone()
-            if marker is None:
-                from nanobot.session.jsonl_migration import migrate_jsonl
-
-                migrate_jsonl(self, workspace)
-                db.execute("INSERT INTO storage_meta (key, value) VALUES ('jsonl_import', 'complete')")
-            elif marker[0] != "complete":
-                raise RuntimeError(
-                    f"invalid JSONL migration marker in {self.path}: {marker[0]!r}; "
-                    "restore a valid database backup or repair the marker explicitly"
-                )
-        from nanobot.session.jsonl_migration import finish_workspace_migration
-
-        finish_workspace_migration(self, workspace)
+            # Idempotent read-performance indexes; safe on all v7 databases without bumping user_version.
+            sqlite_catalog.ensure_indexes(db)
+            db.execute("""CREATE INDEX IF NOT EXISTS history_message_bodies ON history_entries
+                       (session_key,turn_ordinal,position) WHERE kind IN ('input','answer','answer_segment')""")
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS sessions_parent_session_key ON sessions (
+                    json_extract(metadata, '$.parent_session_key')
+                ) WHERE json_type(metadata, '$.parent_session_key') = 'text'"""
+            )
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS history_entries_session_kind ON history_entries (
+                    session_key, kind, turn_ordinal, position
+                )"""
+            )
 
     def _metadata(self, db: sqlite3.Connection, key: str, raw: str) -> dict[str, Any]:
         metadata = _object(raw)
@@ -337,24 +337,46 @@ class SqliteSessionStore:
             row = db.execute("SELECT * FROM sessions WHERE key=?", (key,)).fetchone()
             if row is None:
                 return None
+            last_archived = int(row["last_archived"])
             session = Session(
                 key=key,
-                messages=[_object(item[0]) for item in db.execute(
-                    "SELECT record FROM messages WHERE session_key=? ORDER BY position", (key,),
-                )] if history else [],
                 created_at=datetime.fromisoformat(row["created_at"]),
                 updated_at=datetime.fromisoformat(row["updated_at"]),
                 metadata=self._metadata(db, key, row["metadata"]),
-                last_consolidated=row["last_archived"],
+                last_consolidated=last_archived,
                 provider_state=ProviderConversationState.from_private_record(
                     _object(row["provider_state"])
                 ) if row["provider_state"] is not None else None,
                 revision=row["revision"], generation=row["generation"], persisted=True,
             )
-            if not history:
-                # A header carries the real offset even though history was not requested.
-                session.last_archived = row["last_archived"]
-            return session
+            # Headers have no messages against which to validate the archive boundary.
+            session.last_archived = last_archived
+            return self.load_message_window(session, 0) if history else session
+
+    def load_message_window(self, header: Session, offset: int) -> Session:
+        """Attach messages from the same read transaction as the header."""
+        key = header.key
+        with self.transaction(write=False) as db:
+            if offset > 0 and db.execute(
+                """SELECT EXISTS(SELECT 1 FROM messages WHERE session_key=? AND position=0)
+                      AND EXISTS(SELECT 1 FROM messages WHERE session_key=? AND position=?)""",
+                (key, key, offset - 1),
+            ).fetchone()[0]:
+                messages: list[dict[str, Any]] = []
+                for position, record in db.execute(
+                    "SELECT position, record FROM messages WHERE session_key=? AND position>=? ORDER BY position",
+                    (key, offset),
+                ):
+                    if position != offset + len(messages):
+                        break
+                    messages.append(_object(record))
+                else:
+                    if header.last_archived <= offset + len(messages):
+                        return replace(header, messages=messages, _message_offset=offset)
+            # A missing anchor or inconsistent suffix must not hide valid history.
+            return replace(header, messages=[_object(row[0]) for row in db.execute(
+                "SELECT record FROM messages WHERE session_key=? ORDER BY position", (key,),
+            )])
 
     def has_unarchived_messages(self, key: str) -> bool:
         """Check the indexed suffix without loading the archived transcript."""
@@ -396,41 +418,56 @@ class SqliteSessionStore:
         ))
 
     @staticmethod
-    def _message_list_summary(session: Session) -> tuple[str, str | None]:
-        preview = ""
-        fallback = ""
-        scanned_chars = 0
-        for message in session.messages[:200]:
-            scanned_chars += len(_encode(message)) + 1
-            if scanned_chars > 1_000_000:
-                break
-            if is_hidden_history_message(message):
-                continue
-            text = message_preview_text(message)
-            if message.get("role") == "user" and text:
-                preview = text
-                break
-            if message.get("role") == "assistant" and not fallback:
-                fallback = text
-        preview = preview or fallback
+    def _message_list_summary(
+        session: Session,
+        *,
+        existing_preview: str = "",
+        existing_visible: str | None = None,
+    ) -> tuple[str, str | None]:
+        offset = session.message_offset
+        preview = existing_preview if offset > 0 else ""
+        if not preview and offset < 200:
+            fallback = ""
+            scanned_chars = 0
+            for message in session.messages[: 200 - offset]:
+                scanned_chars += len(_encode(message)) + 1
+                if scanned_chars > 1_000_000:
+                    break
+                if is_hidden_history_message(message):
+                    continue
+                text = message_preview_text(message)
+                if message.get("role") == "user" and text:
+                    preview = text
+                    break
+                if message.get("role") == "assistant" and not fallback:
+                    fallback = text
+            preview = preview or fallback
         last_visible = next((m["timestamp"] for m in reversed(session.messages)
                              if m.get("timestamp") and not is_hidden_history_message(m)
                              and m.get("role") in {"user", "assistant"}), None)
+        if last_visible is None and offset > 0:
+            last_visible = existing_visible
         return preview, last_visible
 
     def save(self, session: Session, *, message_start: int = 0) -> None:
         """Commit history, optionally skipping a prefix verified at this revision."""
-        if not 0 <= message_start <= len(session.messages):
+        offset = session.message_offset
+        total = session.total_message_count
+        if offset and message_start < offset:
+            raise ValueError("partial session cannot overwrite omitted prefix")
+        if not offset <= message_start <= total:
             raise ValueError("invalid message suffix boundary")
-        records = [_encode(message) for message in session.messages[message_start:]]
+        records = [_encode(message) for message in session.messages[message_start - offset:]]
         provider = _encode(session.provider_state.to_private_record()) if session.provider_state else None
-        preview, last_visible = self._message_list_summary(session)
         with self.transaction() as db:
-            row = db.execute("SELECT revision, generation FROM sessions WHERE key=?", (session.key,)).fetchone()
+            row = db.execute(
+                "SELECT revision, generation, preview, visible_updated_at FROM sessions WHERE key=?",
+                (session.key,),
+            ).fetchone()
             if row is None:
                 if session.persisted:
                     raise SessionConflictError("session was deleted")
-                if message_start:
+                if message_start or offset:
                     raise ValueError("a new session must include its full history")
                 db.execute("""INSERT INTO sessions (
                     key, created_at, updated_at, metadata, provider_state, last_archived,
@@ -438,8 +475,12 @@ class SqliteSessionStore:
                 ) VALUES (?, ?, ?, '{}', NULL, 0, 0, ?, '', '', NULL)""", (
                     session.key, session.created_at.isoformat(), session.updated_at.isoformat(), session.generation,
                 ))
-            elif row[0] != session.revision or row[1] != session.generation:
+            elif row["revision"] != session.revision or row["generation"] != session.generation:
                 raise SessionConflictError("session history changed")
+            preview, last_visible = self._message_list_summary(
+                session, existing_preview=row["preview"] if row and offset else "",
+                existing_visible=row["visible_updated_at"] if row and offset else None,
+            )
             db.execute("UPDATE sessions SET updated_at=?, provider_state=?, last_archived=?, revision=revision+1, preview=?, visible_updated_at=? WHERE key=?", (
                 session.updated_at.isoformat(), provider, session.last_archived,
                 preview, last_visible, session.key,
@@ -452,7 +493,7 @@ class SqliteSessionStore:
                     (session.key, position, record)
                     for position, record in enumerate(records, message_start)
                 ])
-            db.execute("DELETE FROM messages WHERE session_key=? AND position>=?", (session.key, len(session.messages)))
+            db.execute("DELETE FROM messages WHERE session_key=? AND position>=?", (session.key, total))
             self._write_metadata(db, session.key, session.metadata, bump_revision=False)
         session.revision += 1
         session.persisted = True
@@ -509,6 +550,43 @@ class SqliteSessionStore:
             self._write_metadata(db, key, metadata)
             if updated_at is not None:
                 db.execute("UPDATE sessions SET updated_at=? WHERE key=?", (updated_at.isoformat(), key))
+
+    def read_origin_summary(self, key: str) -> tuple[dict[str, Any], str] | None:
+        """Read (metadata, preview) for a session from canonical messages without loading the full transcript."""
+        with self.transaction(write=False) as db:
+            row = db.execute(
+                "SELECT metadata FROM sessions WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return None
+            metadata = _object(row["metadata"])
+            preview = ""
+            fallback_preview = ""
+            cursor = db.execute(
+                """SELECT record FROM messages
+                   WHERE session_key = ?
+                     AND (typeof(record) = 'blob' OR json_extract(record, '$.role') IN ('user', 'assistant'))
+                   ORDER BY position""",
+                (key,),
+            )
+            try:
+                for (raw_record,) in cursor:
+                    message = _object(raw_record)
+                    if is_hidden_history_message(message):
+                        continue
+                    text = message_preview_text(message)
+                    if not text:
+                        continue
+                    role = message.get("role")
+                    if role == "user":
+                        preview = text
+                        break
+                    if not fallback_preview and role == "assistant":
+                        fallback_preview = text
+            finally:
+                cursor.close()
+            return metadata, (preview or fallback_preview)
 
     def read_version(self, key: str) -> tuple[str, int] | None:
         """Read the committed lifecycle and revision without decoding history or metadata."""
@@ -590,15 +668,12 @@ class SqliteSessionStore:
     def list_handle_metadata(self) -> list[dict[str, Any]]:
         """Read just the allocation headers, irrespective of archive membership."""
         with self.transaction(write=False) as db:
-            rows = db.execute(f"""
-                SELECT key, created_at, json_extract(metadata, '$.session_handle'),
-                    CASE WHEN json_type(metadata, '$.{SESSION_TYPE_KEY}') IS NULL THEN ?
-                         ELSE json_extract(metadata, '$.{SESSION_TYPE_KEY}') END
-                FROM sessions
-            """, (CONVERSATION.name,))
-            return [{"key": key, "created_at": created,
-                     "metadata": {"session_handle": name, SESSION_TYPE_KEY: kind}}
-                    for key, created, name, kind in rows]
+            return sqlite_catalog.list_handle_metadata(db)
+
+    def list_webui_key_types(self, key_prefix: str) -> list[tuple[str, dict[str, Any]]]:
+        """Read persisted keys under *key_prefix* and effective kinds, including archived sessions."""
+        with self.transaction(write=False) as db:
+            return sqlite_catalog.list_webui_key_types(db, key_prefix)
 
     def project_session_handle_names(
         self, project: Callable[[Iterator[tuple[str, object]]], _T],
@@ -618,36 +693,6 @@ class SqliteSessionStore:
         return {"key": key, "created_at": session.created_at.isoformat(),
                 "updated_at": session.updated_at.isoformat(),
                 "metadata": session.metadata, "messages": session.messages}
-
-    def migrate_history(
-        self, name: str, collect: Callable[[list[SessionInfo]], list[HistoryImport]],
-    ) -> None:
-        """Commit a channel-owned legacy import and its once-only marker together."""
-        with self.transaction() as db:
-            marker = db.execute("SELECT value FROM storage_meta WHERE key=?", (name,)).fetchone()
-            if marker is not None:
-                if marker[0] != "complete":
-                    raise RuntimeError(f"invalid history import marker: {name}")
-                return
-            for item in collect(self.list_sessions()):
-                session = self.load(item.key, history=False)
-                if session is None:
-                    session = Session(key=item.key)
-                    if item.created_at_ms:
-                        session.created_at = datetime.fromtimestamp(item.created_at_ms / 1000)
-                    if item.updated_at_ms:
-                        session.updated_at = datetime.fromtimestamp(item.updated_at_ms / 1000)
-                    self.save(session)
-                revision = self.project_history(item.key, lambda reader: reader.revision)
-                if revision is not None and revision[1] >= 0:
-                    raise SessionConflictError(f"history already exists before import: {item.key}")
-                self.append_history(item.key, item.facts, expected_generation=session.generation)
-                db.execute("UPDATE history_heads SET updated_at_ms=max(updated_at_ms, ?) WHERE session_key=?",
-                           (item.updated_at_ms, item.key))
-                # Import ownership survives deletion: another namespace must not
-                # mistake this instance-wide backup for a new orphan later.
-                db.execute("INSERT INTO storage_meta (key, value) VALUES (?, 'complete')", (f"{name}:{item.key}",))
-            db.execute("INSERT INTO storage_meta (key, value) VALUES (?, 'complete')", (name,))
 
     def project_history(self, key: str, project: Callable[[HistoryReader], _T]) -> _T:
         """Project durable display facts and canonical messages from one snapshot."""
@@ -768,6 +813,8 @@ class SqliteSessionStore:
 
     def replace_input_suffix(self, session: Session, ordinal: int, position: int, new_input: HistoryFact) -> None:
         """Delete only the model/display suffix and persist the journal with its displayed input."""
+        if session.message_offset:
+            raise ValueError("replace_input_suffix requires full session history")
         key = session.key
         generation = uuid4().hex
         provider = _encode(session.provider_state.to_private_record()) if session.provider_state else None
@@ -923,33 +970,18 @@ class SqliteSessionStore:
         )
 
     def list_metadata(self, *, archived: bool | None = None, keys: Sequence[str] | None = None) -> list[dict[str, Any]]:
-        archive_join = "JOIN" if archived is True else "LEFT JOIN"
-        filters = ["session_archives.key IS NULL"] if archived is False else []
-        if keys is not None:
-            filters.append("sessions.key IN (SELECT value FROM json_each(?))")
-        where = "WHERE " + " AND ".join(filters) if filters else ""
         with self.transaction(write=False) as db:
-            # Fetch one value so a large list does not cross the Python/SQLite
-            # iterator boundary for every session while other workers are busy.
-            encoded = db.execute(f"""
-                SELECT json_group_array(json_object(
-                    'key', key, 'created_at', created_at, 'updated_at', updated_at,
-                    'archived', archived, 'generation', generation, 'title', title, 'preview', preview, 'visible_updated_at', visible_updated_at,
-                    'metadata', metadata, 'history_updated_at_ms', history_updated_at_ms,
-                    'history_preview', history_preview
-                )) FROM (
-                    SELECT sessions.key, created_at, updated_at, metadata, generation, title,
-                           sessions.preview, visible_updated_at, session_archives.key IS NOT NULL AS archived,
-                           coalesce(history_heads.updated_at_ms, 0) AS history_updated_at_ms,
-                           coalesce(nullif(history_heads.user_preview, ''), history_heads.preview, '') AS history_preview
-                    FROM sessions {archive_join} session_archives ON session_archives.key=sessions.key
-                    LEFT JOIN history_heads ON history_heads.session_key=sessions.key
-                    {where}
-                    ORDER BY sessions.updated_at DESC
-                )
-            """, (_encode(keys),) if keys is not None else ()).fetchone()[0]
-            rows = cast(list[dict[str, Any]], json.loads(encoded))
-            for row in rows:
-                row["path"] = str(self.path)
-                row["metadata"] = _object(row["metadata"])
-            return rows
+            return sqlite_catalog.list_metadata(db, str(self.path), archived=archived, keys=keys)
+
+    def list_webui_metadata(
+        self,
+        *,
+        key_patterns: Sequence[str],
+        archived: bool | None = None,
+        keys: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read sidebar rows with only the persisted metadata fields used by the WebUI."""
+        with self.transaction(write=False) as db:
+            return sqlite_catalog.list_metadata(
+                db, str(self.path), archived=archived, keys=keys, key_patterns=key_patterns,
+            )

@@ -1,19 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { switchModelPreset } from "@/lib/switch-model-preset";
 import { useClient } from "@/providers/ClientProvider";
-import { useNanobotStream } from "@/hooks/useNanobotStream";
 import {
   ApiError,
   deleteSession as apiDeleteSession,
-  fetchSessionAutomations,
   listSessions,
 } from "@/lib/api";
 import { webuiThreadCache } from "@/lib/webui-thread-cache";
 import { readReloadSessions, writeReloadCache } from "@/lib/reload-cache";
 import type {
   ChatSummary,
-  SessionAutomationJob,
   SessionDeleteResult,
   WorkspaceScopePayload,
 } from "@/lib/types";
@@ -31,6 +28,7 @@ export function useSessions(includeArchived = false): {
   createChat: (
     workspaceScope?: WorkspaceScopePayload | null,
     modelPreset?: string | null,
+    initialMessage?: string,
   ) => Promise<string>;
   forkChat: (sourceChatId: string, beforeUserIndex: number, title?: string) => Promise<string>;
   deleteChat: (
@@ -38,7 +36,6 @@ export function useSessions(includeArchived = false): {
     options?: { confirmedAutomationIds?: string[] },
   ) => Promise<SessionDeleteResult>;
   forgetOptimisticChats: (keys: string[]) => Set<string>;
-  getSessionAutomations: (key: string) => Promise<SessionAutomationJob[]>;
 } {
   const { client, token } = useClient();
   const [sessions, setSessions] = useState<ChatSummary[]>(readReloadSessions);
@@ -57,6 +54,10 @@ export function useSessions(includeArchived = false): {
   const refreshPendingRef = useRef(false);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   tokenRef.current = token;
+
+  useLayoutEffect(() => {
+    client.setChannelSessions(sessions);
+  }, [client, sessions]);
 
   useEffect(() => {
     if (sessions.length || !loading) writeReloadCache("activeSessions", sessions.filter(row => !row.archived).slice(0, 200));
@@ -143,6 +144,7 @@ export function useSessions(includeArchived = false): {
   const createChat = useCallback(async (
     workspaceScope?: WorkspaceScopePayload | null,
     modelPreset?: string | null,
+    initialMessage = "",
   ): Promise<string> => {
     // Claim the draft for one retry; a concurrent creation must get its own ID.
     const draft = failedDraftRef.current;
@@ -167,7 +169,7 @@ export function useSessions(includeArchived = false): {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         title: "",
-        preview: "",
+        preview: initialMessage.replace(/\s+/g, " ").trim().slice(0, 120),
         modelPreset: preset,
         workspaceScope: workspaceScope ?? null,
         projectLocked: false,
@@ -227,11 +229,6 @@ export function useSessions(includeArchived = false): {
     return removed;
   }, []);
 
-  const getSessionAutomations = useCallback(async (key: string) => {
-    const result = await fetchSessionAutomations(tokenRef.current, key);
-    return result.jobs;
-  }, []);
-
   return {
     sessions,
     archivedKeys,
@@ -244,13 +241,5 @@ export function useSessions(includeArchived = false): {
     forkChat,
     deleteChat,
     forgetOptimisticChats,
-    getSessionAutomations,
   };
-}
-
-export function useSessionHistory(key: string | null) {
-  const { messages, messagesKey, messagesReady, history, refreshHistory, loadOlder } = useNanobotStream(
-    null, undefined, false, undefined, undefined, undefined, { key },
-  );
-  return { messages, messagesKey, messagesReady, ...history, refresh: refreshHistory, loadOlder };
 }

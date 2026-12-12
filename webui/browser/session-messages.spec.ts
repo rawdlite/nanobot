@@ -142,22 +142,22 @@ test("triggered replies keep the ordinary reply column with and without side act
   await triggered.hover();
   await expect(side).toHaveCSS("opacity", "1");
   const buttons = side.getByRole("button");
-  await expect(buttons).toHaveCount(4);
+  await expect(buttons).toHaveCount(3);
   await expect(buttons.nth(0)).toHaveAccessibleName("Copy");
   await expect(buttons.nth(1)).toHaveAccessibleName(/Release fallback model/);
   await expect(buttons.nth(2)).toHaveAccessibleName("New chat from here");
-  await expect(buttons.nth(3)).toHaveAttribute("data-message-block-activity-action", "true");
-  const [copy, source, fork, activity] = await buttons.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+  const activity = pane.getByRole("button", { name: /^Worked/ });
+  await expect(activity).toBeVisible();
+  expect((await activity.boundingBox())!.y).toBeLessThan((await triggered.boundingBox())!.y);
+  const [copy, source, fork] = await buttons.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
   expect(source.top).toBeCloseTo(copy.top, 0);
   expect(copy.right).toBeLessThanOrEqual(source.left);
   expect(source.right).toBeLessThanOrEqual(fork.left);
-  expect(fork.right).toBeLessThanOrEqual(activity.left);
   expect(fork.top).toBeCloseTo(copy.top, 0);
-  expect(activity.top).toBeCloseTo(copy.top, 0);
   const rail = (await side.boundingBox())!;
   expect(rail.x).toBeGreaterThanOrEqual((await pane.boundingBox())!.x);
   expect(copy.left).toBeGreaterThanOrEqual(rail.x);
-  expect(activity.right).toBeLessThanOrEqual(rail.x + rail.width);
+  expect(fork.right).toBeLessThanOrEqual(rail.x + rail.width);
   expect(rail.x + rail.width).toBeLessThanOrEqual(left);
   expect((await triggered.boundingBox())!.x).toBeCloseTo(left, 0);
   await side.locator("[data-automation-trigger]").focus();
@@ -169,6 +169,8 @@ test("wrapped reply selection keeps the native range for copy and follow-up", as
   await page.goto("/browser/fixture.html?case=session-messages");
   const reply = page.locator(".markdown-content p").filter({ hasText: "Thanks, I will keep those details." });
   await reply.scrollIntoViewIfNeeded();
+  const nativeStyle = () => reply.evaluate(p => [getComputedStyle(p).position, getComputedStyle(p, "::selection").backgroundColor]);
+  const originalStyle = await nativeStyle();
   const text = await reply.evaluate(p => {
     p.style.maxWidth = "12ch";
     const range = document.createRange();
@@ -188,4 +190,6 @@ test("wrapped reply selection keeps the native range for copy and follow-up", as
   await page.getByRole("button", { name: "Ask about selection" }).click();
   await expect(page.getByRole("status").filter({ hasText: text })).toBeVisible();
   await expect(ink).toHaveCount(0);
+  await page.emulateMedia({ forcedColors: "none" });
+  await expect.poll(nativeStyle).toEqual(originalStyle);
 });

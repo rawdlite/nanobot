@@ -12,6 +12,7 @@ from loguru import logger
 
 from nanobot.bus.events import (
     INBOUND_META_MODEL_CONTROL,
+    INBOUND_META_TRIGGER_CONTROL,
     INBOUND_META_USER_SHELL,
     OUTBOUND_META_AGENT_UI,
     OutboundMessage,
@@ -38,7 +39,7 @@ from nanobot.bus.outbound_events import (
 from nanobot.bus.queue import MessageBus
 from nanobot.bus.runtime_events import SubagentTaskChanged
 from nanobot.command.results import message_text
-from nanobot.context_graph import ContextGraph, ContextGraphParts, graph_from_parts
+from nanobot.context_graph import ContextGraph, ContextGraphParts, ContextSnapshot, graph_from_parts
 from nanobot.context_sources import PromptSourcesEvent
 from nanobot.events import ModelRequestEvent
 from nanobot.pairing.events import PairingChanged
@@ -74,7 +75,11 @@ from nanobot.webui.outbound_wire import (
     project_notification,
     project_tool_events,
 )
-from nanobot.webui.session_identity import webui_session_key
+from nanobot.webui.session_identity import (
+    channel_session_key,
+    webui_display_session_key,
+    webui_session_key,
+)
 from nanobot.webui.session_projection import WebUISessionProjection
 from nanobot.webui.temporary_chats import WebUITemporaryChats
 from nanobot.webui.transcript import (
@@ -156,26 +161,41 @@ class WebUIOutboundDelivery:
         event = msg.event
         if not isinstance(event, ModelRequestEvent | ContextCompactionEvent):
             return project_notification(msg.chat_id, event, msg.metadata)
-        persistent = self._temporary_chats.should_persist_transcript(msg.chat_id)
+        persistent = self._persists_transcript(msg.chat_id)
         parts: ContextGraphParts | None = None
         graph: ContextGraph | None = None
+        snapshot: ContextSnapshot | None = None
         try:
             if isinstance(event, ModelRequestEvent):
-                parts = await self._context_graph.snapshot_parts(msg.chat_id, msg.metadata, persistent=persistent)
+                parts = await self._context_graph.snapshot_parts(
+                    msg.chat_id, msg.metadata, persistent=persistent,
+                    context_window_tokens=event.context_window_tokens,
+                )
             elif event.phase == "succeeded":
-                parts = await self._context_graph.reset(msg.chat_id, msg.metadata, persistent=persistent)
-            if parts is not None:
+                parts, window_tokens = await self._context_graph.reset_with_window(
+                    msg.chat_id, msg.metadata, persistent=persistent,
+                )
+                if parts is not None:
+                    graph = graph_from_parts(parts)
+                    if window_tokens is not None:
+                        snapshot = {
+                            "graph": graph,
+                            "estimated_tokens": sum(
+                                node["tokens"] for node in graph["nodes"] if node["state"] == "loaded"
+                            ),
+                            "context_window_tokens": window_tokens,
+                        }
+            if parts is not None and graph is None:
                 graph = graph_from_parts(parts)
         except Exception:
             logger.exception("Unable to observe context graph")
         if graph is None and isinstance(event, ModelRequestEvent):
             graph = {"nodes": [], "edges": []}
-        notification = project_notification(msg.chat_id, event, msg.metadata, context_graph=graph)
+        notification = project_notification(
+            msg.chat_id, event, msg.metadata, context_graph=graph, context_snapshot=snapshot,
+        )
         assert notification is not None
         return replace(notification, context_graph_parts=parts)
-
-    async def initialize(self) -> None:
-        await self._transcripts.initialize()
 
     def bind_pairing(self, bus: MessageBus, *, channel: str) -> Callable[[], None]:
         async def queue_changed(event: PairingChanged) -> None:
@@ -183,9 +203,12 @@ class WebUIOutboundDelivery:
 
         return bus.subscribe(queue_changed, PairingChanged)
 
+    def _persists_transcript(self, chat_id: str) -> bool:
+        return channel_session_key(chat_id) is None and self._temporary_chats.should_persist_transcript(chat_id)
+
     def discard(self, chat_id: str, *, complete: bool = False) -> None:
         """Forget unclosed streams when a turn ends or its chat is discarded."""
-        if not complete or self._temporary_chats.should_persist_transcript(chat_id):
+        if not complete or self._persists_transcript(chat_id):
             self._context_graph.discard(chat_id)
         for buffers in (self._stream_text_buffers, self._reasoning_text_buffers):
             for key in tuple(buffers):
@@ -194,7 +217,7 @@ class WebUIOutboundDelivery:
 
     async def hydrate(self, chat_id: str) -> None:
         for event in await self._session_projection.hydration_events(
-            webui_session_key(chat_id), chat_id,
+            webui_display_session_key(chat_id), chat_id,
         ):
             if event["event"] == "goal_state":
                 await self._send_goal_state(chat_id, event["goal_state"])
@@ -240,7 +263,7 @@ class WebUIOutboundDelivery:
             and all(previous.metadata.get(key) == following.metadata.get(key) for key in (
                 HISTORY_GENERATION_METADATA_KEY, WEBUI_TURN_METADATA_KEY, WEBSOCKET_TURN_OWNER_METADATA_KEY,
             ))
-            and self._temporary_chats.should_persist_transcript(following.chat_id)
+            and self._persists_transcript(following.chat_id)
         )
 
     async def _send_batch(self, messages: Sequence[OutboundMessage]) -> None:
@@ -310,7 +333,7 @@ class WebUIOutboundDelivery:
 
     async def _current_delivery(self, msg: OutboundMessage) -> bool:
         delivery = msg.delivery
-        key = webui_session_key(msg.chat_id)
+        key = webui_display_session_key(msg.chat_id)
         generation = msg.metadata.get(HISTORY_GENERATION_METADATA_KEY)
         if delivery is not None and delivery.session_generation is not None and (
             delivery.session_key != key or generation != delivery.session_generation
@@ -333,14 +356,14 @@ class WebUIOutboundDelivery:
                 return
             if len(messages) == 1:
                 delivery = msg.delivery
-                if (delivery is not None and delivery.session_key == webui_session_key(msg.chat_id)
+                if (delivery is not None and delivery.session_key == webui_display_session_key(msg.chat_id)
                         and delivery.session_generation and HISTORY_GENERATION_METADATA_KEY not in msg.metadata):
                     msg = replace(msg, metadata={**msg.metadata, HISTORY_GENERATION_METADATA_KEY: delivery.session_generation})
                 await self._send_event(msg)
                 if self._dialogues is not None and (msg.event is None or isinstance(
                     msg.event, (GoalStatusEvent, UserInputEvent, TurnEndEvent, SessionUpdatedEvent, SideChannelReplyEvent),
                 )) and self._temporary_chats.should_persist_transcript(msg.chat_id):
-                    await self._dialogues.changed([webui_session_key(msg.chat_id)])
+                    await self._dialogues.changed([webui_display_session_key(msg.chat_id)])
             else:
                 await self._send_batch(messages)
 
@@ -377,7 +400,7 @@ class WebUIOutboundDelivery:
         if isinstance(event, PromptSourcesEvent):
             await self._context_graph.observe_prompt(
                 msg.chat_id, event.sources, msg.metadata, system_sources=event.system_sources,
-                persistent=self._temporary_chats.should_persist_transcript(msg.chat_id),
+                persistent=self._persists_transcript(msg.chat_id),
             )
             return
         if isinstance(event, PairingChanged):
@@ -470,7 +493,7 @@ class WebUIOutboundDelivery:
                     )
             return
         if isinstance(event, SessionUpdatedEvent):
-            if recipients:
+            if recipients or channel_session_key(msg.chat_id) is not None:
                 await self.session_updated(msg.chat_id, scope=event.scope)
             return
         progress = event if isinstance(event, ProgressEvent) else None
@@ -498,13 +521,22 @@ class WebUIOutboundDelivery:
         if notification_id is not None:
             # This is the entire notification turn; no turn_end will retire a counter.
             event.update(turn_id=notification_id, turn_phase=phase, turn_seq=1)
-        record = {**event, **(transcript_overrides or {})}
         if (
             (metadata or {}).get(WEBUI_RESTART_CONTROL_METADATA_KEY) is True
             or (metadata or {}).get(INBOUND_META_MODEL_CONTROL) is True
-            or not self._temporary_chats.should_persist_transcript(chat_id)
+            or not self._persists_transcript(chat_id)
         ):
             return True
+        record = {**event, **(transcript_overrides or {})}
+        if (metadata or {}).get(INBOUND_META_TRIGGER_CONTROL) is True:
+            # The idle worker emits a completion; the inline (busy) path does not.
+            if phase == "complete" and event.get("outcome", "completed") == "completed":
+                return True
+            # Successful receipts bypass history. Retained diagnostics need a
+            # visible replay identity, not the hidden live request correlation.
+            turn_id = record.get("turn_id")
+            if isinstance(turn_id, str):
+                record["turn_id"] = "trigger:" + turn_id.removeprefix(WEBUI_SYSTEM_COMMAND_TURN_PREFIX)
         if deferred_receipt:
             # Let channel delivery retry storage failures with the original generation, before fanout.
             return await self._transcripts.append_many(chat_id, [record], metadata=metadata, raise_storage_errors=True)
@@ -538,7 +570,7 @@ class WebUIOutboundDelivery:
         phase: str,
         include_source: bool = False,
     ) -> bool:
-        if not self._temporary_chats.should_persist_transcript(chat_id):
+        if not self._persists_transcript(chat_id):
             self._transcripts.prepare_event(
                 chat_id, event, metadata=metadata, phase=phase, include_source=include_source,
             )
@@ -591,7 +623,7 @@ class WebUIOutboundDelivery:
             payload["tool_events"] = project_tool_events(progress.tool_events)
             await self._context_graph.observe_tools(
                 msg.chat_id, payload["tool_events"], msg.metadata,
-                persistent=self._temporary_chats.should_persist_transcript(msg.chat_id),
+                persistent=self._persists_transcript(msg.chat_id),
             )
         agent_ui = msg.metadata.get(OUTBOUND_META_AGENT_UI)
         if agent_ui is not None:
@@ -604,6 +636,11 @@ class WebUIOutboundDelivery:
         notification_id = msg.event.notification_id if isinstance(msg.event, SideChannelReplyEvent) else None
         recipients = self._transport.webui_recipients(ChatAudience(msg.chat_id))
         body = await self._message_payload(msg, progress)
+        if (msg.metadata.get(INBOUND_META_TRIGGER_CONTROL) is True and isinstance(msg.event, CommandResultEvent)
+                and msg.event.created_trigger is not None):
+            body["command_result"] = {"command": msg.event.command, "trigger": msg.event.created_trigger}
+            await self._fanout(recipients, body, label=" ", on_sent=msg.confirm_sent if msg.sent is not None else None)
+            return
         guarded_receipt = notification_id is not None and bool(msg.metadata.get(HISTORY_GENERATION_METADATA_KEY))
         persisted = await self._persist_turn_transcript_event(
             msg.chat_id, body, metadata=msg.metadata,
@@ -741,7 +778,9 @@ class WebUIOutboundDelivery:
         await self._fanout(recipients, payload, label=" goal_status ")
 
     async def session_updated(self, chat_id: str, *, scope: str | None = None) -> None:
-        recipients = self._transport.webui_recipients("all_connections")
+        recipients = self._transport.webui_recipients(
+            "authenticated_webui" if channel_session_key(chat_id) is not None else "all_connections",
+        )
         if not recipients:
             return
         payload: SessionUpdatedWirePayload = {"event": "session_updated", "chat_id": chat_id}

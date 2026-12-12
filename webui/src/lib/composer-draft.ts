@@ -1,3 +1,4 @@
+import { isSessionKey } from "./session-identity";
 import type { SessionMention } from "./types";
 import { readAnchors, type AttachmentAnchor } from "./inline-attachments";
 import { isLocalAttachment, type LocalAttachment } from "../../../packages/client-events/attachments";
@@ -27,7 +28,7 @@ function readDraft(raw: string): ComposerDraft | undefined {
   const sessionMentions = value.sessionMentions.flatMap((item: unknown): SessionMention[] => {
     if (!isRecord(item) || typeof item.name !== "string"
       || !/^[\p{L}\p{N}_-]{1,80}$/u.test(item.name)
-      || typeof item.session_key !== "string" || !item.session_key.startsWith("websocket:")
+      || typeof item.session_key !== "string" || !isSessionKey(item.session_key)
       || item.session_key.length > 512 || typeof item.title !== "string") return [];
     return [{
       name: item.name,
@@ -57,13 +58,33 @@ export function clearStoredComposerDrafts(): void {
 }
 
 export class ComposerDraftStore extends Map<string, ComposerDraft> {
+  // Last persisted value read or written by this tab; other tabs share localStorage, not this map.
+  private readonly saved = new Map<string, string>();
+
+  private removeOwnSavedDraft(key: string): void {
+    const expected = this.saved.get(key);
+    this.saved.delete(key);
+    try {
+      if (expected !== undefined && localStorage.getItem(STORAGE_PREFIX + key) === expected) removeStoredDraft(key);
+    } catch { /* Storage is optional. */ }
+  }
+
+  discard(key: string): void {
+    this.removeOwnSavedDraft(key);
+    super.delete(key);
+  }
+
   override get(key: string, persist = false): ComposerDraft | undefined {
     const cached = super.get(key);
     if (cached || !persist) return cached;
     try {
       const raw = localStorage.getItem(STORAGE_PREFIX + key);
-      const draft = raw ? readDraft(raw) : undefined;
-      if (draft) super.set(key, draft);
+      if (!raw) return undefined;
+      const draft = readDraft(raw);
+      if (draft) {
+        super.set(key, draft);
+        this.saved.set(key, raw);
+      }
       return draft;
     } catch {
       return undefined;
@@ -82,9 +103,9 @@ export class ComposerDraftStore extends Map<string, ComposerDraft> {
       && previous.sessionMentions.every((mention, index) => mention === draft.sessionMentions[index]);
     // Restoring a composer is not an edit. Pending sends retain this identity across mounts.
     super.set(key, unchanged ? previous : draft);
-    if (!persist) return this;
+    if (!persist || unchanged) return this;
     if (!draft.text && !draft.quotedContext && !draft.attachments.some(isLocalAttachment)) {
-      removeStoredDraft(key);
+      this.removeOwnSavedDraft(key);
       return this;
     }
     try {
@@ -95,16 +116,19 @@ export class ComposerDraftStore extends Map<string, ComposerDraft> {
         attachments: draft.attachments.filter(isLocalAttachment),
         anchors: draft.anchors,
       });
-      if (raw.length <= MAX_STORED_CHARS) localStorage.setItem(STORAGE_PREFIX + key, raw);
-      else removeStoredDraft(key);
+      if (raw.length <= MAX_STORED_CHARS) {
+        localStorage.setItem(STORAGE_PREFIX + key, raw);
+        this.saved.set(key, raw);
+      } else this.removeOwnSavedDraft(key);
     } catch {
-      // Keep the in-memory draft, but do not restore an older saved version after refresh.
-      removeStoredDraft(key);
+      // Keep the in-memory edit without restoring this tab's stale version after refresh.
+      this.removeOwnSavedDraft(key);
     }
     return this;
   }
 
   override delete(key: string): boolean {
+    this.saved.delete(key);
     removeStoredDraft(key);
     return super.delete(key);
   }

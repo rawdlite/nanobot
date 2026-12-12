@@ -12,7 +12,7 @@ import string
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -934,9 +934,7 @@ class OpenAICompatProvider(LLMProvider):
                 wire_effort = mapped or None
                 semantic_effort = mapped or "none"
 
-        if strip_effort:
-            wire_effort = None
-        elif wire_effort and semantic_effort != "none":
+        if not strip_effort and wire_effort and semantic_effort != "none":
             kwargs["reasoning_effort"] = wire_effort
 
         # Only send thinking controls when reasoning_effort is explicit so
@@ -1451,13 +1449,6 @@ class OpenAICompatProvider(LLMProvider):
             reasoning_content=reasoning_content if isinstance(reasoning_content, str) else None,
         )
 
-    @classmethod
-    def _parse_chunks(cls, chunks: Iterable[Any]) -> LLMResponse:
-        accumulator = cls._ChatStreamAccumulator(cls)
-        for chunk in chunks:
-            accumulator.add(chunk)
-        return accumulator.finish()
-
     @staticmethod
     def _handle_error(
         e: Exception,
@@ -1611,14 +1602,6 @@ class OpenAICompatProvider(LLMProvider):
                         completed |= bool(chunk.choices[0].finish_reason)
                         delta_obj = chunk.choices[0].delta
                         raw_delta_content = getattr(delta_obj, "content", None)
-                        if on_content_delta:
-                            # Mistral streams content as a list of {"type":"thinking",
-                            # ...} + {"type":"text",...} blocks. Extract just the
-                            # text portion before invoking the callback so callers
-                            # never see non-string content.
-                            text = self._extract_text_content(raw_delta_content)
-                            if text:
-                                await _emit_chat_delta(on_content_delta, text)
                         if on_thinking_delta:
                             reasoning = getattr(delta_obj, "reasoning_content", None) or getattr(
                                 delta_obj, "reasoning", None,
@@ -1630,6 +1613,10 @@ class OpenAICompatProvider(LLMProvider):
                                 r_text = self._extract_thinking_content(raw_delta_content)
                             if r_text:
                                 await _emit_chat_delta(on_thinking_delta, r_text)
+                        if on_content_delta:
+                            text = self._extract_text_content(raw_delta_content)
+                            if text:
+                                await _emit_chat_delta(on_content_delta, text)
                         if on_tool_call_delta:
                             indexed_calls = accumulator.indexed_calls(_get(delta_obj, "tool_calls") or [])
                             for tool_index, tool_delta in indexed_calls:

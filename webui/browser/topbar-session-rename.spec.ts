@@ -40,11 +40,20 @@ async function openReview(page: Page, split = false) {
 test("switches split panes with a click and renames directly from the current title", async ({ page }) => {
   const startReview = await openReview(page, true);
   const breadcrumb = page.getByRole("navigation", { name: "Breadcrumb" });
-  const review = breadcrumb.getByRole("button", { name: new RegExp(title) });
-  const notes = breadcrumb.getByRole("button", { name: /Release notes/ });
+  const review = breadcrumb.getByRole("button", { name: new RegExp(`^(?:Rename: )?${title}$`) });
+  const notes = breadcrumb.getByRole("button", { name: /^(?:Rename: )?Release notes$/ });
   await expect(page.getByRole("banner").getByText("Connected", { exact: true })).toBeAttached();
   startReview();
   await expect(page.getByText("Check the release", { exact: true }).first()).toBeVisible();
+
+  // Split panes bleed to the top viewport edge with a visible divider between them.
+  const pane = (await page.getByTestId(`workbench-pane-${key}`).boundingBox())!;
+  const x = Math.round(pane.x + pane.width);
+  const y = Math.round(pane.y);
+  expect(y).toBe(0);
+  const pixel = (x: number, y: number) => page.screenshot({ clip: { x, y, width: 1, height: 1 } });
+  expect(await pixel(x, y + 24)).not.toEqual(await pixel(x - 1, y + 24));
+
   await review.hover();
   await expect(review.getByRole("img")).toHaveCount(0);
   await expect(breadcrumb.getByRole("button", { name: "Rename", exact: true })).toHaveCount(0);
@@ -58,23 +67,47 @@ test("switches split panes with a click and renames directly from the current ti
   await notes.press("F2");
   await input.fill("Published notes");
   await input.press("Enter");
-  await expect(breadcrumb.getByRole("button", { name: /Published notes/ })).toHaveAttribute("aria-current", "page");
+  await expect(breadcrumb.getByRole("button", { name: /^(?:Rename: )?Published notes$/ })).toHaveAttribute("aria-current", "page");
   await expect(review).toBeVisible();
 });
 
 test("renames a lone session from its breadcrumb title and reopens the editor from mobile More", async ({ page }) => {
   await openReview(page);
+  await page.getByRole("textbox", { name: `Message ${title}` }).waitFor();
   const sessionJobs = page.getByRole("button", { name: "Automations for this chat" });
   await sessionJobs.hover();
   await expect(page.getByRole("tooltip")).toHaveText("Automations for this chat");
+  const newTopic = page.getByTestId("topbar-new-chat-button");
   const search = page.getByTestId("topbar-search-button");
-  await search.hover();
+  const [newTopicBox, searchBox] = await Promise.all([newTopic.boundingBox(), search.boundingBox()]);
+  if (!newTopicBox || !searchBox) throw new Error("Top-bar tooltip triggers are not visible");
+  const lowerEdgeY = newTopicBox.y + newTopicBox.height - 3;
+  await page.mouse.move(newTopicBox.x + newTopicBox.width / 2, lowerEdgeY);
+  await expect(page.getByRole("tooltip")).toHaveText(/New topic\s*(Ctrl\+Shift\+O|⌘⇧O)/);
+  // Slide horizontally along the lower edge directly into Search without leaving the previous hint's grace area.
+  await page.mouse.move(searchBox.x + searchBox.width / 2, lowerEdgeY, { steps: 12 });
+  await expect(newTopic).toHaveAttribute("data-state", "closed");
   await expect(search).toHaveAttribute("data-state", "instant-open");
+  await expect(page.getByRole("tooltip")).toHaveText(/Search\s*(Ctrl\+K|⌘K)/);
+  // Moving downward onto the open hint bubble keeps it visible.
+  const searchTipBox = await page.locator("[data-radix-popper-content-wrapper]").boundingBox();
+  if (!searchTipBox) throw new Error("Search tooltip bubble is not visible");
+  await page.mouse.move(searchTipBox.x + searchTipBox.width / 2, searchTipBox.y + searchTipBox.height / 2, { steps: 6 });
+  await expect(page.getByRole("tooltip")).toHaveText(/Search\s*(Ctrl\+K|⌘K)/);
   const connection = page.getByRole("banner").getByRole("status").filter({ hasText: "Connected" });
   await connection.hover();
   await expect(page.getByRole("tooltip")).toHaveText("Connected");
   const breadcrumb = page.getByRole("navigation", { name: "Breadcrumb" });
-  await breadcrumb.getByRole("button", { name: "Switch project" }).hover();
+  const switchProject = breadcrumb.getByRole("button", { name: "Switch project" });
+  const capsule = breadcrumb.getByTestId("topbar-left-capsule");
+  const [pill, mark, arrow] = await Promise.all(
+    [capsule, capsule.locator("img"), switchProject.locator("svg path")].map(async el => (await el.boundingBox())!),
+  );
+  const leftGap = mark.x - pill.x;
+  const rightGap = pill.x + pill.width - (arrow.x + arrow.width);
+  expect(Math.abs(leftGap - rightGap)).toBeLessThanOrEqual(2);
+  await switchProject.hover();
+  await expect(switchProject).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   const label = breadcrumb.getByRole("button", { name: title });
   await expect(breadcrumb.getByRole("button", { name: "Switch session" })).toHaveCount(0);
   const input = page.getByRole("textbox", { name: "Topic name" });
@@ -96,7 +129,7 @@ test("renames a lone session from its breadcrumb title and reopens the editor fr
   });
   await page.reload();
   await page.setViewportSize({ width: 390, height: 844 });
-  const more = page.getByTestId("topbar-mobile-menu");
+  const more = page.getByTestId("topbar-global-menu");
   await more.click();
   await page.getByRole("menuitem", { name: "Rename" }).click();
   await expect(input).toBeFocused();
@@ -144,26 +177,30 @@ test.describe("mobile overflow menu", () => {
     await expect(page.locator("[data-prompt-navigator-trigger]")).toBeHidden();
     await expect(page.locator("[data-session-info-trigger]")).toBeHidden();
 
-    const more = page.getByTestId("topbar-mobile-menu");
+    const more = page.getByTestId("topbar-global-menu");
     await more.click();
     await expect(page.getByRole("menuitem", { name: "Message navigation" })).toBeVisible();
     await expect(page.getByRole("menuitem", { name: "Automations" }).first()).toBeVisible();
     await expect(page.getByRole("menuitem", { name: "Search" })).toBeVisible();
     await expect(page.getByRole("menuitem", { name: /Switch host/ })).toBeVisible();
 
+    const dismissDialog = async (name: string) => {
+      const dialog = page.getByRole("dialog", { name, exact: true });
+      // A dialog can be visible before its entrance finishes and it accepts input.
+      await dialog.click({ trial: true });
+      await page.keyboard.press("Escape");
+      await expect(dialog).toBeHidden();
+    };
     await page.getByRole("menuitem", { name: "Message navigation" }).click();
-    await expect(page.getByRole("dialog", { name: "My messages" })).toBeVisible();
-    await page.keyboard.press("Escape");
+    await dismissDialog("My messages");
 
     await more.click();
     await page.getByRole("menuitem", { name: "Automations" }).first().click();
-    await expect(page.getByRole("dialog", { name: "Automations" })).toBeVisible();
-    await page.keyboard.press("Escape");
+    await dismissDialog("Automations");
 
     await more.click();
     await page.getByRole("menuitem", { name: /Switch host/ }).click();
-    await expect(page.getByRole("dialog", { name: "Switch host" })).toBeVisible();
-    await page.keyboard.press("Escape");
+    await dismissDialog("Switch host");
 
     await more.click();
     await page.getByRole("menuitem", { name: "Search" }).click();

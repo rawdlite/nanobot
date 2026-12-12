@@ -12,6 +12,33 @@ test("dragging across the usage chart does not select dashboard text", async ({ 
   const dialog = page.getByRole("dialog", { name: /Token usage/i });
   await dialog.getByText("Last 30 days").dblclick();
   expect(await page.evaluate(() => window.getSelection()?.toString())).toBe("");
+  const kpiHeading = dialog.getByText("30-day volume");
+  const modelRow = dialog.getByRole("list", { name: "Favorite models" }).getByRole("listitem").first();
+  await kpiHeading.dragTo(modelRow, { sourcePosition: { x: 4, y: 6 } });
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe("");
   await dialog.locator('[role="img"][tabindex="0"]').first().focus();
   await expect(page.getByRole("tooltip")).toContainText("TTFT");
+});
+
+test("the mobile overview opens at today and keeps the reading position on refresh", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.clock.setFixedTime(new Date("2026-09-09T12:00:00Z"));
+  let tokens = 100;
+  await page.route("**/api/settings/usage", route => route.fulfill({ json: {
+    days: [{ date: "2026-09-09", total_tokens: tokens, input_tokens: tokens, output_tokens: 0,
+      cache_read_tokens: 0, cache_write_tokens: 0, cache_read_observed_input_tokens: 0,
+      cache_write_observed_input_tokens: 0, requests: 1 }],
+  } }));
+  await page.goto("/browser/fixture.html?case=settings-interactions&mode=shell&section=overview");
+  const viewport = page.locator(".token-heatmap-viewport");
+  const today = viewport.locator('[data-today="true"]');
+  await expect(today).toHaveAccessibleName(/100 tokens/);
+  expect(await viewport.evaluate(el => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0);
+  await expect(today).toBeInViewport({ ratio: 1 });
+
+  await viewport.evaluate(el => { el.scrollLeft = 0; });
+  tokens = 200;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(today).toHaveAccessibleName(/200 tokens/);
+  await expect(viewport).toHaveJSProperty("scrollLeft", 0);
 });

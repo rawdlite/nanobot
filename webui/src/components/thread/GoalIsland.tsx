@@ -5,8 +5,9 @@ import { useTranslation } from "react-i18next";
 import { MarkdownText, preloadMarkdownText } from "@/components/MarkdownText";
 import { Button } from "@/components/ui/button";
 import { LoadingRing } from "@/components/ui/loading-ring";
+import { BlurMorph } from "@/components/ui/motion-primitives";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { useToast } from "@/components/ui/toast";
+import { useToastAttempt } from "@/hooks/useToastAttempt";
 import { useOverlayEscapeFocus } from "@/hooks/useOverlayEscapeFocus";
 import type { GoalStateWsPayload } from "@/lib/types";
 
@@ -42,7 +43,7 @@ export function GoalIsland({ goal, cancelDisabled, onCancel, placement = "header
   const [animateEnter] = useState(() => (
     typeof document === "undefined" || !document.documentElement.hasAttribute("data-session-transition")
   ));
-  const showToast = useToast();
+  const beginCancel = useToastAttempt(goal);
   const [scrollBody, setScrollBody] = useState<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -51,13 +52,9 @@ export function GoalIsland({ goal, cancelDisabled, onCancel, placement = "header
   const syncGeometry = (panel: HTMLDivElement) => {
     const triggerRect = triggerRef.current?.getBoundingClientRect();
     const panelRect = panel.getBoundingClientRect();
-    if (triggerRect && triggerRect.width > 0) {
-      panel.style.setProperty("--goal-trigger-width", `${triggerRect.width}px`);
-      panel.style.setProperty("--goal-trigger-height", `${triggerRect.height}px`);
-    }
-    if (panelRect.width > 0 && panelRect.height > 0) {
-      panel.style.setProperty("--goal-to-width", `${panelRect.width}px`);
-      panel.style.setProperty("--goal-to-height", `${panelRect.height}px`);
+    if (triggerRect && panelRect.width > 0 && panelRect.height > 0) {
+      panel.style.setProperty("--goal-trigger-x", String(triggerRect.width / panelRect.width));
+      panel.style.setProperty("--goal-trigger-y", String(triggerRect.height / panelRect.height));
     }
   };
   const setPanelNode = (node: HTMLDivElement | null) => {
@@ -72,8 +69,8 @@ export function GoalIsland({ goal, cancelDisabled, onCancel, placement = "header
       syncGeometry(panel);
       const shape = getComputedStyle(surface);
       const text = getComputedStyle(content);
-      panel.style.setProperty("--goal-from-width", shape.width);
-      panel.style.setProperty("--goal-from-height", shape.height);
+      panel.style.setProperty("--goal-from-x", shape.getPropertyValue("--goal-island-scale-x"));
+      panel.style.setProperty("--goal-from-y", shape.getPropertyValue("--goal-island-scale-y"));
       panel.style.setProperty("--goal-from-radius", shape.getPropertyValue("--goal-island-radius"));
       panel.style.setProperty("--goal-from-opacity", text.opacity);
       panel.style.setProperty("--goal-from-transform", text.transform);
@@ -95,11 +92,13 @@ export function GoalIsland({ goal, cancelDisabled, onCancel, placement = "header
     aria-busy={cancelling}
     title={cancelDisabled ? t("thread.composer.cancelGoalOffline") : undefined}
     onClick={async () => {
+      const attempt = beginCancel();
       setCancelling(true);
       try {
         await onCancel();
       } catch {
-        showToast?.({ message: t("thread.composer.cancelGoalFailed"), tone: "error", dedupeKey: "cancel-goal" });
+        attempt.show?.({ message: t("thread.composer.cancelGoalFailed"), tone: "error", dedupeKey: "cancel-goal",
+          action: { label: t("thread.composer.goalStateExpandAria"), run: () => changeOpen(true) } });
       } finally {
         setCancelling(false);
       }
@@ -136,7 +135,7 @@ export function GoalIsland({ goal, cancelDisabled, onCancel, placement = "header
           data-detail-mounted={!!scrollBody}
           data-animate-enter={!isFooter && animateEnter ? true : undefined}
           role="status"
-          aria-label={status === "blocked" ? [t("thread.composer.goalBlocked"), recap].filter(Boolean).join(" · ") : t("thread.composer.goalStateStrip", { label })}
+          aria-label={status === "blocked" ? [t("thread.composer.goalBlocked"), recap].filter(Boolean).join(": ") : t("thread.composer.goalStateStrip", { label })}
         >
           <PopoverTrigger asChild>
             <button
@@ -153,9 +152,11 @@ export function GoalIsland({ goal, cancelDisabled, onCancel, placement = "header
               onFocus={() => { void preloadMarkdownText(); }}
             >
               {!isFooter ? <span className="goal-island-surface" aria-hidden /> : null}
-              {status === "blocked"
-                ? <CircleAlert className="goal-island-status-icon h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                : <LoadingRing className={isFooter ? "h-3.5 w-3.5 shrink-0 text-muted-foreground" : "h-3 w-3 shrink-0 text-muted-foreground"} />}
+              <BlurMorph contentKey={status} variant="icon" className="shrink-0">
+                {status === "blocked"
+                  ? <CircleAlert className="goal-island-status-icon h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  : <LoadingRing className={isFooter ? "h-3.5 w-3.5 shrink-0 text-muted-foreground" : "h-3 w-3 shrink-0 text-muted-foreground"} />}
+              </BlurMorph>
               {collapsedLabel ? (
                 <span className={status === "blocked" ? "goal-island-label goal-island-reason min-w-0 truncate" : "goal-island-label min-w-0 truncate"}>
                   {collapsedLabel}

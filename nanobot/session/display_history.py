@@ -72,14 +72,6 @@ class HistoryFact:
 
 
 @dataclass(frozen=True)
-class HistoryImport:
-    key: str
-    facts: list[HistoryFact]
-    created_at_ms: int = 0
-    updated_at_ms: int = 0
-
-
-@dataclass(frozen=True)
 class HistoryTurn:
     ordinal: int
     record_count: int
@@ -138,13 +130,6 @@ class HistoryReader:
             (self.key, after, upper),
         ):
             yield HistoryTurn(*row)
-
-    def read_entries(self, ordinal: int) -> list[tuple[int, HistoryFact]]:
-        return [(row[0], HistoryFact.decode(row[1])) for row in self._db.execute(
-            """SELECT position, record FROM decoded_history_entries
-               WHERE session_key=? AND turn_ordinal=? ORDER BY position""",
-            (self.key, ordinal),
-        )]
 
     def latest_context_usage(self, generation: str) -> tuple[int, int, bool] | None:
         """Read (tokens, window, estimated) from the latest request or compaction boundary."""
@@ -236,12 +221,43 @@ class HistoryReader:
         ).fetchone()[0]
         return earlier + int(within_turn)
 
+    def read_turns_entries_batch(
+        self, start_ordinal: int, end_ordinal: int,
+    ) -> dict[int, list[tuple[int, HistoryFact, int]]]:
+        """Batch-read all decoded entries and byte sizes for [start_ordinal, end_ordinal) in one query."""
+        by_turn: dict[int, list[tuple[int, HistoryFact, int]]] = {}
+        for ordinal, position, raw, size in self._db.execute(
+            """SELECT turn_ordinal, position, record,
+                      max(length(CAST(record AS BLOB)),
+                          coalesce(json_extract(record, '$.uncompressed_bytes'), 0))
+               FROM decoded_history_entries
+               WHERE session_key=? AND turn_ordinal>=? AND turn_ordinal<?
+               ORDER BY turn_ordinal, position""",
+            (self.key, start_ordinal, end_ordinal),
+        ):
+            by_turn.setdefault(ordinal, []).append((position, HistoryFact.decode(raw), int(size)))
+        return by_turn
+
     def has_input(self, input_id: str) -> bool:
         return self._db.execute(
             """SELECT 1 FROM history_entries WHERE session_key=? AND kind='input'
                AND json_extract(record, '$.content.input_id')=?""",
             (self.key, input_id),
         ).fetchone() is not None
+
+    def has_all_inputs(self, input_ids: set[str] | frozenset[str]) -> bool:
+        if not input_ids:
+            return True
+        if len(input_ids) == 1:
+            return self.has_input(next(iter(input_ids)))
+        found = int(self._db.execute(
+            """SELECT count(DISTINCT json_extract(record, '$.content.input_id'))
+               FROM history_entries
+               WHERE session_key=? AND kind='input'
+                 AND json_extract(record, '$.content.input_id') IN (SELECT value FROM json_each(?))""",
+            (self.key, json.dumps(list(input_ids), ensure_ascii=False)),
+        ).fetchone()[0])
+        return found >= len(input_ids)
 
     def has_missing_input_references(self, ordinal: int) -> bool:
         """Detect backfill across page boundaries without loading answer bodies."""
@@ -300,6 +316,25 @@ class HistoryReader:
         for ordinal, position, record in self._db.execute(
             """SELECT turn_ordinal, position, record FROM decoded_history_entries WHERE session_key=?
                AND kind='input' AND json_extract(header, '$.content.input_id') IS ?""", (self.key, input_id),
+        ):
+            yield ordinal, position, HistoryFact.decode(record)
+
+    def answers_may_be_recovered(self, ordinal: int) -> bool:
+        """A replay of this incomplete turn may withdraw every stored answer."""
+        return self._db.execute(
+            """SELECT 1 FROM history_turns AS t JOIN history_entries AS e
+               ON e.session_key=t.session_key AND e.turn_ordinal=t.ordinal AND e.position=t.record_count-1
+               WHERE t.session_key=? AND t.ordinal=? AND t.user_count<=1 AND e.kind='completion'
+               AND json_type(e.record, '$.content.transcript_incomplete')='true'
+               AND EXISTS (SELECT 1 FROM messages WHERE session_key=t.session_key)""", (self.key, ordinal),
+        ).fetchone() is not None
+
+    def message_bodies(self, before: tuple[int, int], limit: int) -> Iterator[tuple[int, int, HistoryFact]]:
+        """Seek past trace records without decoding them (including compressed archives)."""
+        for ordinal, position, record in self._db.execute(
+            """SELECT turn_ordinal, position, record FROM decoded_history_entries WHERE session_key=?
+               AND kind IN ('input','answer','answer_segment') AND (turn_ordinal,position)<(?,?)
+               ORDER BY turn_ordinal DESC, position DESC LIMIT ?""", (self.key, *before, limit),
         ):
             yield ordinal, position, HistoryFact.decode(record)
 

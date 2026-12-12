@@ -10,6 +10,7 @@ from loguru import logger
 from nanobot.events import NO_EVENTS, EventSink
 from nanobot.session.keys import is_dream_session
 from nanobot.session.manager import Session, SessionManager
+from nanobot.session.recovery import PENDING_USER_TURN_KEY, RUNTIME_CHECKPOINT_KEY
 from nanobot.session.summary import (
     SessionSummary,
     session_summary_from_metadata,
@@ -86,7 +87,7 @@ class AutoCompact:
                 continue
             if not await self.sessions.state.has_unarchived_messages(key):
                 continue
-            session = await self.sessions.state.get(key)
+            session = await self.sessions.state.get_header(key)
             try:
                 runtime = await resolve_runtime(session)
             except (KeyError, ValueError):
@@ -95,14 +96,15 @@ class AutoCompact:
             schedule_background(self._archive(key, runtime=runtime))
 
     async def _archive(self, key: str, *, runtime: LLMRuntime) -> None:
-        if is_dream_session(key):
-            self._archiving.discard(key)
-            return
         try:
             async with self._session_lock(key):
                 # A turn may have refreshed activity while this archive waited.
                 session = await self.sessions.state.get_header(key)
-                if not self._is_expired(session.updated_at):
+                if (
+                    not self._is_expired(session.updated_at)
+                    or session.metadata.get(PENDING_USER_TURN_KEY)
+                    or RUNTIME_CHECKPOINT_KEY in session.metadata
+                ):
                     return
                 # Idle compaction and turns share one transcript boundary.
                 summary = await self.consolidator.compact_idle_session(
@@ -112,7 +114,7 @@ class AutoCompact:
                     reason="idle",
                 )
                 if summary:
-                    session = await self.sessions.state.get(key)
+                    session = await self.sessions.state.get_header(key)
                     stored = session_summary_from_metadata(
                         session.metadata,
                         fallback_last_active=session.updated_at,
@@ -135,8 +137,6 @@ class AutoCompact:
     ) -> tuple[Session, SessionSummary | None]:
         """Resolve a summary while preserving the turn's owner-issued draft."""
         if is_dream_session(key):
-            self._archiving.discard(key)
-            self._summaries.pop(key, None)
             return session, None
         entry = self._summaries.pop(key, None)
         if entry:

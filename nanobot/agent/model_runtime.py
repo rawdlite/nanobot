@@ -165,10 +165,6 @@ class ModelRuntimeResolver:
     def model_preset(self) -> str | None:
         return self._runtime.model_preset
 
-    @property
-    def provider_signature(self) -> tuple[object, ...] | None:
-        return self._runtime.snapshot_signature
-
     def current(self, *, refresh: bool = False) -> LLMRuntime:
         """Return the selected runtime, optionally refreshing the default source."""
         if refresh:
@@ -213,21 +209,6 @@ class ModelRuntimeResolver:
         errors = [result for result in results if isinstance(result, BaseException)]
         if errors:
             raise BaseExceptionGroup("failed to close model providers", errors)
-
-    def adopt_snapshot(
-        self,
-        snapshot: ProviderSnapshot,
-    ) -> LLMRuntime:
-        """Select a snapshot as the default for future turns."""
-        self._recent_override = None
-        runtime = self.resolve_snapshot(snapshot)
-        self._runtime = runtime
-        self._tracks_provider_generation = runtime.model_preset is None
-        self._default_selection_signature = preset_helpers.default_selection_signature(
-            runtime.snapshot_signature,
-            runtime.model_preset,
-        )
-        return runtime
 
     def resolve_preset(self, name: str | None) -> LLMRuntime:
         """Resolve a named preset without changing the selected default."""

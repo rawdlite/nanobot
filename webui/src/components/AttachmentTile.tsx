@@ -34,7 +34,7 @@ export function AttachmentTile({ attachment, className, inline = false, variant 
   if (attachment.kind === "image" && hasUrl && !failed) {
     return (
       <span className={cn("not-prose my-3 block max-w-full", className)}>
-        <ImageThumbnail key={attachment.url} image={attachment}
+        <ImageThumbnail image={attachment}
           size={variant === "compact" ? "compact" : "large"} edgeState={edgeState} onSealEnd={onSealEnd}
           onOpen={() => setImageOpen(true)} onError={() => setFailedUrl(attachment.url)} />
         <ImageLightbox images={[attachment]} index={imageOpen ? 0 : null}
@@ -60,7 +60,7 @@ export function AttachmentTile({ attachment, className, inline = false, variant 
           preload="metadata"
           onError={() => setFailedUrl(videoUrl)}
           className={cn(
-            "block w-full bg-black",
+            "block w-full bg-[var(--media-ink)]",
             variant === "compact" ? "max-h-40" : "max-h-[26rem]",
           )}
           aria-label={attachment.name ? `${t("message.videoAttachment", { defaultValue: "Video attachment" })}: ${attachment.name}` : t("message.videoAttachment", { defaultValue: "Video attachment" })}
@@ -71,6 +71,7 @@ export function AttachmentTile({ attachment, className, inline = false, variant 
 
   const filePath = attachment.name || attachment.url?.split(/[?#]/, 1)[0] || "";
   const name = attachment.name || label;
+  const isCompact = attachment.kind === "file";
   const available = hasUrl && !failed;
   const status = available ? undefined : pending ? t("message.delivery.sending") : t("message.attachmentUnavailable");
   const download = available ? <a href={attachment.url} download={name} title={name}
@@ -79,9 +80,9 @@ export function AttachmentTile({ attachment, className, inline = false, variant 
     <Download aria-hidden className="size-4" />
   </a> : undefined;
 
-  return <span data-file-attachment className={cn("not-prose inline-flex w-24 max-w-full shrink-0 flex-col gap-1 align-top", className)}>
-    <AttachmentCard buttonId={attachment.referenceId} name={name} description={status} action={download} edgeState={edgeState} onSealEnd={onSealEnd}>
-      <AttachmentTypeFace name={filePath} kind={attachment.kind} />
+  return <span data-file-attachment className={cn("not-prose inline-flex max-w-full shrink-0 flex-col gap-1 align-top", isCompact ? "w-44" : "w-24", className)}>
+    <AttachmentCard buttonId={attachment.referenceId} name={name} description={status} action={download} edgeState={edgeState} layout={isCompact ? "compact" : "square"} onSealEnd={onSealEnd}>
+      <AttachmentTypeFace name={filePath} kind={attachment.kind} layout={isCompact ? "compact" : "square"} displayName={name} />
     </AttachmentCard>
     {status ? <span className="break-words text-center text-[11px] leading-4 text-muted-foreground">{status}</span> : null}
     {attachment.kind === "video" && failed && !pending ? (

@@ -1,4 +1,7 @@
+import { SearchMark, SearchSummary, useSettledSearch } from "@/components/ui/search";
+
 import { useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   Check,
   ChevronUp,
@@ -13,6 +16,8 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { LoadingRing } from "@/components/ui/loading-ring";
+import { MOTION_EASE, MOTION_SPRINGS } from "@/components/ui/motion-presets";
+import { BlurMorph, useMotionAllowed } from "@/components/ui/motion-primitives";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { ConnectionBadge } from "@/components/ConnectionBadge";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -39,13 +44,17 @@ function HostMenuItems({ picker, variant = "menu", onSelectDone }: {
   onSelectDone?: () => void;
 }) {
   const { t } = useTranslation();
+  const allowed = useMotionAllowed();
   useEffect(() => picker.watchDirectory?.(), [picker.watchDirectory]);
   const [searchable] = useState(() => picker.profiles.length > 5);
   const [query, setQuery] = useState("");
   const [order] = useState(() => [picker.currentId, ...picker.recentIds]);
   const search = useRef<HTMLInputElement>(null);
+  const clearButton = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const needle = query.trim().toLocaleLowerCase();
+  const filter = useSettledSearch(query);
+  const clear = () => { setQuery(""); search.current?.focus(); };
+  const needle = filter.query.trim().toLocaleLowerCase();
   const matches = (...values: string[]) => values.some((value) => value.toLocaleLowerCase().includes(needle));
   const showLocal = matches(t("remote.local"), picker.localName);
   const profiles = picker.profiles.filter(({ name, host }) => matches(name, host));
@@ -88,50 +97,90 @@ function HostMenuItems({ picker, variant = "menu", onSelectDone }: {
   return <div className="flex min-h-0 flex-col"
     onPointerMoveCapture={(event) => { if (!isSheet && document.activeElement === search.current) event.preventDefault(); }}
     onPointerOutCapture={(event) => { if (!isSheet && document.activeElement === search.current) event.preventDefault(); }}
-    onKeyDownCapture={(event) => {
+    onKeyDown={(event) => {
     if (!searchable || isSheet) return;
     if (event.nativeEvent.isComposing) { event.stopPropagation(); return; }
     const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    const noMatches = !showLocal && !profiles.length && Boolean(query);
     if (event.target === search.current) {
       // Keep spaces and IME input out of Radix's menu typeahead.
       if (event.key !== "Escape") event.stopPropagation();
       if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Tab") {
         event.preventDefault();
-        (event.key === "ArrowUp" || event.shiftKey ? items.at(-1) : items[0])?.focus();
+        if (noMatches && (event.key === "ArrowDown" || (event.key === "Tab" && !event.shiftKey))) {
+          clearButton.current?.focus();
+        } else {
+          (event.key === "ArrowUp" || event.shiftKey ? items.at(-1) : items[0])?.focus();
+        }
       } else if (event.key === "Enter") {
         event.preventDefault();
-        if (needle) list.current?.querySelector<HTMLElement>('[role="menuitem"]')?.click();
+        if (!filter.pending && needle && (showLocal || profiles.length)) list.current?.querySelector<HTMLElement>('[role="menuitem"]')?.click();
+      }
+    } else if (event.target === clearButton.current) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault(); event.stopPropagation(); items[0]?.focus();
+      } else if (event.key === "ArrowUp" || (event.key === "Tab" && event.shiftKey)) {
+        event.preventDefault(); event.stopPropagation(); search.current?.focus();
+      } else if (event.key === "Tab") {
+        event.preventDefault(); event.stopPropagation(); items[0]?.focus();
       }
     } else if (event.key === "Tab" || (event.key === "ArrowUp" && event.target === items[0])) {
       event.preventDefault(); event.stopPropagation(); search.current?.focus();
     }
   }}>
-    {searchable ? <div className="flex shrink-0 items-center gap-2 px-2.5 pb-2 pt-1.5">
+    {searchable ? <div className="mx-1 mb-1 flex shrink-0 items-center gap-2 rounded-lg px-2 py-1 focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring">
       <Search aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
-      <input ref={search} aria-label={t("remote.searchHosts")} placeholder={t("remote.searchHosts")}
+      <input ref={search} aria-label={t("remote.searchHosts")} placeholder={t("remote.searchHosts")} {...filter.inputProps}
         value={query} onChange={(event) => setQuery(event.target.value)} autoComplete="off" spellCheck={false}
-        className="touch-text-input h-7 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-muted-foreground" />
+        className="touch-text-input h-7 min-w-0 flex-1 bg-transparent text-[13px] placeholder:text-muted-foreground focus:[outline:0] forced-colors:focus-visible:[outline:auto]" />
+      {query ? <button ref={clearButton} type="button" aria-label={t("common.clearSearch")} onClick={clear}
+        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:h-10 [@media(pointer:coarse)]:w-10">
+        <X aria-hidden className="h-3.5 w-3.5" />
+      </button> : null}
+      <SearchSummary query={filter.query} pending={filter.pending} count={profiles.length + Number(showLocal)} />
     </div> : !isSheet ? <DropdownMenuLabel className="shrink-0">{t("remote.switchHost")}</DropdownMenuLabel> : null}
     <div ref={list} role="group" aria-label={t("remote.switchHost")}
       className="min-h-0 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-track-transparent">
     {showLocal && renderEntry("local", () => picker.select(null), <>
       <Laptop className="h-4 w-4 shrink-0 text-muted-foreground" />
-      <span className="min-w-0 flex-1"><span className="block">{t("remote.local")}</span><span className="block truncate text-xs text-muted-foreground">{picker.localName}</span></span>
-      {!picker.currentId && <Check className="h-4 w-4 shrink-0" />}
+      <span className="min-w-0 flex-1"><span className="block"><SearchMark text={t("remote.local")} query={needle} /></span><span className="block truncate text-xs text-muted-foreground"><SearchMark text={picker.localName} query={needle} /></span></span>
+      {!picker.currentId && (allowed ? (
+        <motion.span
+          initial={{ scale: 0.55, opacity: 0 }}
+          animate={{ scale: 1, opacity: 1 }}
+          transition={MOTION_SPRINGS.bouncy}
+          className="inline-flex shrink-0"
+        >
+          <Check className="h-4 w-4 shrink-0" />
+        </motion.span>
+      ) : (
+        <Check className="h-4 w-4 shrink-0" />
+      ))}
     </>, { "aria-current": !picker.currentId ? "true" : undefined })}
     {showLocal && !!profiles.length && divider}
     {profiles.map((profile) => renderEntry(profile.id, () => picker.select(profile.id), <>
       <Server className="h-4 w-4 shrink-0 text-muted-foreground" />
-      <span className="min-w-0 flex-1"><span className="block truncate">{profile.name}</span><span className="block truncate text-xs text-muted-foreground">{profile.host}</span></span>
+      <span className="min-w-0 flex-1"><span className="block truncate"><SearchMark text={profile.name} query={needle} /></span><span className="block truncate text-xs text-muted-foreground"><SearchMark text={profile.host} query={needle} /></span></span>
       <span id={`host-state-${profile.id}`}><HostConnectionStatus state={profile.state} compact /></span>
-      {picker.currentId === profile.id && <Check aria-label={t("remote.current")} className="h-4 w-4 shrink-0" />}
+      {picker.currentId === profile.id && (allowed ? (
+        <motion.span
+          initial={{ scale: 0.55, opacity: 0 }}
+          animate={{ scale: 1, opacity: 1 }}
+          transition={MOTION_SPRINGS.bouncy}
+          className="inline-flex shrink-0"
+        >
+          <Check aria-label={t("remote.current")} className="h-4 w-4 shrink-0" />
+        </motion.span>
+      ) : (
+        <Check aria-label={t("remote.current")} className="h-4 w-4 shrink-0" />
+      ))}
     </>, {
       "aria-label": `${profile.name} ${profile.host}`,
       "aria-describedby": `host-state-${profile.id}`,
       title: `${profile.name}\n${profile.host}`,
       "aria-current": picker.currentId === profile.id ? "true" : undefined,
     }))}
-    {!showLocal && !profiles.length && <p role="status" className="px-2.5 py-6 text-center text-xs text-muted-foreground">{t("remote.noMatchingHosts")}</p>}
+    {!showLocal && !profiles.length && <p className="px-2.5 py-6 text-center text-xs text-muted-foreground">{t("remote.noMatchingHosts")}</p>}
     </div>
     <div className="shrink-0">
     {picker.pending && <>{divider}{renderEntry("cancel", picker.cancel, <><X className="h-4 w-4" /><span>{t("remote.cancelSwitch")}</span></>, {})}</>}
@@ -153,6 +202,8 @@ export function HostSwitcherView({ picker, status, collapsed = false, className,
   menuSide?: "top" | "bottom";
 }) {
   const { t } = useTranslation();
+  const allowed = useMotionAllowed();
+  const [menuOpen, setMenuOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   if (!picker) return <ConnectionBadge status={status} className={className} />;
   const shell = picker.kind === "shell" ? picker : null;
@@ -179,16 +230,69 @@ export function HostSwitcherView({ picker, status, collapsed = false, className,
       if (rect) picker.open({ left: rect.left, top: rect.top, width: rect.width, height: rect.height });
     } : undefined}>
     <span className="relative flex shrink-0 items-center justify-center">
-      {waiting ? <LoadingRing className="h-4 w-4" /> : failed ? <CircleAlert className="h-4 w-4" />
-        : remote ? <Server className="h-4 w-4" /> : <Laptop className="h-4 w-4" />}
-      {!waiting && !failed && <span aria-hidden className={cn("absolute bottom-[1px] right-[0.5px] h-[5px] w-[5px] rounded-full ring-[1.5px] ring-sidebar", currentStatus === "open" ? "bg-emerald-500" : "bg-muted-foreground")} />}
+      <BlurMorph
+        contentKey={waiting ? `waiting:${currentStatus}` : failed ? "failed" : remote ? "remote" : "local"}
+        variant="icon"
+      >
+        {waiting ? (
+          <LoadingRing className={cn("h-4 w-4", currentStatus === "reconnecting" && "text-amber-600 dark:text-amber-400")} />
+        ) : failed ? (
+          <CircleAlert className="h-4 w-4 text-destructive" />
+        ) : remote ? <Server className="h-4 w-4" /> : <Laptop className="h-4 w-4" />}
+      </BlurMorph>
+      {!waiting && !failed && <span aria-hidden className={cn("absolute bottom-[1px] right-[0.5px] h-[5px] w-[5px] rounded-full ring-[1.5px] ring-sidebar transition-colors duration-200", currentStatus === "open" ? "bg-emerald-500" : "bg-muted-foreground")} />}
     </span>
-    {!collapsed && <><span className="truncate" data-sidebar-host-label>{label}</span><ChevronUp className="ml-auto h-3 w-3 shrink-0 opacity-60" data-sidebar-host-label /></>}
+    {!collapsed && <>
+      <span className="truncate" data-sidebar-host-label>{label}</span>
+      {allowed ? (
+        <AnimatePresence initial={false}>
+          {failed || currentStatus === "reconnecting" ? (
+            <motion.span
+              key={failed ? "offline" : "reconnecting"}
+              aria-hidden="true"
+              data-host-connection-indicator
+              initial={{ opacity: 0, scale: 0.9, filter: "blur(2px)" }}
+              animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
+              exit={{ opacity: 0, scale: 0.9, filter: "blur(2px)" }}
+              transition={{ duration: 0.16, ease: MOTION_EASE }}
+              className={cn(
+                "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium leading-none",
+                failed
+                  ? "bg-destructive/15 text-destructive"
+                  : "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+              )}
+            >
+              {failed ? t("remote.offline") : t("connection.reconnecting")}
+            </motion.span>
+          ) : null}
+        </AnimatePresence>
+      ) : failed || currentStatus === "reconnecting" ? (
+        <span
+          aria-hidden="true"
+          data-host-connection-indicator
+          className={cn(
+            "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium leading-none",
+            failed
+              ? "bg-destructive/15 text-destructive"
+              : "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+          )}
+        >
+          {failed ? t("remote.offline") : t("connection.reconnecting")}
+        </span>
+      ) : null}
+      <ChevronUp
+        className={cn(
+          "ml-auto h-3 w-3 shrink-0 opacity-60 transition-transform duration-150 motion-reduce:transition-none",
+          menuOpen && "rotate-180",
+        )}
+        data-sidebar-host-label
+      />
+    </>}
     <span className="sr-only" role="status">{detail}</span>
   </Button>;
   const trigger = <TooltipTrigger asChild>{button}</TooltipTrigger>;
   return <TooltipProvider><Tooltip>
-    {shell ? <DropdownMenu><DropdownMenuTrigger asChild>{trigger}</DropdownMenuTrigger><HostMenuContent picker={shell} side={menuSide} /></DropdownMenu> : trigger}
+    {shell ? <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}><DropdownMenuTrigger asChild>{trigger}</DropdownMenuTrigger><HostMenuContent picker={shell} side={menuSide} /></DropdownMenu> : trigger}
     <TooltipContent side={menuSide} className="max-w-[min(24rem,calc(100vw-2rem))] space-y-1 break-words">
       <p className="font-medium">{picker.name}</p>
       {picker.hostname !== picker.name ? <p className="font-mono text-xs text-muted-foreground">{picker.hostname}</p> : null}

@@ -99,14 +99,6 @@ class _BoundedOutputBuffer:
         self._total_chars = 0
         self._truncated = False
 
-    @property
-    def has_output(self) -> bool:
-        return self._total_chars > 0
-
-    @property
-    def retained_chars(self) -> int:
-        return len(self._content) + self._tail_chars
-
     def append(self, text: str) -> None:
         if not text:
             return
@@ -428,7 +420,6 @@ class ExecSessionManager:
     ) -> None:
         if min(max_foreground, max_sessions) < 1:
             raise ValueError("exec session limits must be positive")
-        self.max_foreground = max_foreground
         self.max_sessions = max_sessions
         self.result_retention = result_retention
         self._slots = asyncio.Semaphore(max_foreground)

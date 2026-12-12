@@ -5,19 +5,25 @@ import {
   AppsIcon,
   ArchiveIcon,
   ArchiveRestore,
+  ArrowLeft,
   AutomationsIcon,
   CalendarClock,
   Check,
   ChevronRight,
+  Columns2,
   ComposeIcon,
+  Globe2,
+  MessageCircleMore,
   MoreHorizontal,
   Pencil,
   PromptNavigationIcon,
   SearchIcon,
   SettingsIcon,
+  SkillsIcon,
   X,
 } from "@/icons";
 import { ThemeToggleIcon } from "@/components/icons/ThemeToggleIcon";
+import { SessionHandleLabel } from "@/components/SessionHandleLabel";
 import { SidebarTopicRename } from "@/components/SidebarTopicRename";
 import { UpdateNotice } from "@/components/UpdateNotice";
 import { HostNavigationContext } from "@/components/remote/host-navigation";
@@ -25,6 +31,9 @@ import { HostSwitcher, HostSwitcherMenuItem, HostSwitcherSheet } from "@/compone
 import { MutedHandleBadge, SessionStatusDot } from "@/components/session/SessionVisuals";
 import { ActiveDialoguesPanel } from "@/components/session/ActiveDialoguesPanel";
 import type { ActiveDialogue } from "@/hooks/use-active-dialogues";
+import type { SettingsSectionKey } from "@/components/settings/contracts";
+import { currentLocale, setAppLanguage } from "@/i18n";
+import { persistLocale, supportedLocales, type SupportedLocale } from "@/i18n/config";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -37,14 +46,17 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { HoverHint } from "@/components/ui/hover-hint";
+import { RollingNumber, SegmentedHighlight } from "@/components/ui/motion-primitives";
 import {
   type EnrichedSession,
+  isChannelWorkspace,
+  type OverviewScope,
   type SessionIntelligenceSnapshot,
 } from "@/lib/session-intelligence";
 import { deriveTemporaryChatTitle } from "@/lib/temporary-chat";
 import { sidebarShortcutAria, sidebarShortcutLabel } from "@/lib/sidebar-shortcuts";
 import type { UpdateMethod } from "@/lib/api";
-import type { ChatSummary } from "@/lib/types";
+import type { ChatSummary, SessionHandle } from "@/lib/types";
 import type { ShellView } from "@/shell-route";
 import { useLiquidGlass } from "@/lib/liquid-glass";
 import { cn } from "@/lib/utils";
@@ -55,8 +67,17 @@ function isApplePlatform(): boolean {
   return /mac|iphone|ipad|ipod/i.test(platform);
 }
 
+function MenuSessionHandle({ handle }: { handle?: SessionHandle | null }) {
+  if (!handle) return null;
+  return (
+    <SessionHandleLabel id={handle.id} className="max-w-24 shrink-0 truncate font-mono text-[11px] font-normal">
+      @{handle.name}
+    </SessionHandleLabel>
+  );
+}
+
 function BreadcrumbMenuChevron() {
-  return <ChevronRight className="h-3.5 w-3.5 transition-transform duration-150 ease-out group-data-[state=open]/crumb:rotate-90" />;
+  return <ChevronRight className="h-3.5 w-3.5 transition-transform duration-150 motion-reduce:transition-none ease-out group-data-[state=open]/crumb:rotate-90" />;
 }
 
 function BreadcrumbMenu({ label, open, onOpenChange, className, testId, children }: {
@@ -73,7 +94,7 @@ function BreadcrumbMenu({ label, open, onOpenChange, className, testId, children
   }}>
     <DropdownMenuTrigger asChild>
       <button type="button" ref={trigger} aria-label={label} data-testid={testId}
-        className="host-no-drag group/crumb inline-flex h-6 w-5 shrink-0 items-center justify-center rounded-full text-muted-foreground/70 hover:bg-foreground/[0.055] hover:text-foreground data-[state=open]:text-foreground">
+        className="host-no-drag group/crumb inline-flex h-6 w-5 shrink-0 items-center justify-center rounded-full text-muted-foreground/70 hover:text-foreground data-[state=open]:text-foreground">
         <BreadcrumbMenuChevron />
       </button>
     </DropdownMenuTrigger>
@@ -94,6 +115,7 @@ function dragWindowFromBackground(event: MouseEvent<HTMLElement>) {
 
 export interface WorkspaceTopBarProps {
   view: ShellView;
+  activeSettingsSection?: SettingsSectionKey;
   intelligence: SessionIntelligenceSnapshot;
   activeDialogues: readonly ActiveDialogue[];
   mobile: boolean;
@@ -102,6 +124,7 @@ export interface WorkspaceTopBarProps {
   activeTemporaryTitle: string | null;
   activeTemporaryKey?: string | null;
   visibleSessionKeys: ReadonlySet<string>;
+  groupPanes?: readonly EnrichedSession[];
   theme: "light" | "dark";
   hostChromeInset?: boolean;
   availableUpdate?: {
@@ -110,15 +133,22 @@ export interface WorkspaceTopBarProps {
     onRequestUpdate?: () => void;
     installationMethod?: UpdateMethod | null;
   };
-  onOpenOverview: (projectId?: string | null) => void;
+  onOpenOverview: (scope: OverviewScope) => void;
+  onBackToChat?: () => void;
   onSelectSession: (key: string) => void;
+  onTogglePinActiveDialogue?: (key: string, pinned: boolean) => void;
+  onDetachPane?: (key: string) => void;
   onCloseTemporaryChat?: (key: string) => void;
   onRequestRename: (key: string, title: string) => Promise<void>;
+  overviewScope?: OverviewScope;
   onNewChat: () => void;
+  onNewChatInProject?: (projectPath?: string, projectName?: string) => void;
   onArchiveSession: (key: string, archive: boolean) => void;
   onDismissNewChat?: () => void;
   onOpenSearch: () => void;
   onOpenApps: () => void;
+  onOpenSkills?: () => void;
+  onOpenChannels?: () => void;
   onOpenAutomations: () => void;
   onOpenSettings: () => void;
   onOpenUpdates?: () => void;
@@ -130,6 +160,7 @@ export interface WorkspaceTopBarProps {
 
 export function WorkspaceTopBar({
   view,
+  activeSettingsSection,
   intelligence,
   activeDialogues,
   mobile,
@@ -138,18 +169,26 @@ export function WorkspaceTopBar({
   activeTemporaryTitle,
   activeTemporaryKey,
   visibleSessionKeys,
+  groupPanes,
   theme,
   hostChromeInset = false,
   availableUpdate,
   onOpenOverview,
+  onBackToChat,
   onSelectSession,
+  onTogglePinActiveDialogue,
+  onDetachPane,
   onCloseTemporaryChat,
   onRequestRename,
+  overviewScope,
   onNewChat,
+  onNewChatInProject,
   onArchiveSession,
   onDismissNewChat,
   onOpenSearch,
   onOpenApps,
+  onOpenSkills,
+  onOpenChannels,
   onOpenAutomations,
   onOpenSettings,
   onOpenUpdates,
@@ -163,11 +202,13 @@ export function WorkspaceTopBar({
   const apple = isApplePlatform();
   const [rootMenuOpen, setRootMenuOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [globalMenuOpen, setGlobalMenuOpen] = useState(false);
   const [hostSheetOpen, setHostSheetOpen] = useState(false);
   const [hasPromptNavigator, setHasPromptNavigator] = useState(false);
   const [hasSessionInfo, setHasSessionInfo] = useState(false);
+  const [activeDialoguesPinned, setActiveDialoguesPinned] = useState(false);
   const leftCapsuleRef = useRef<HTMLDivElement>(null);
+  const backCapsuleRef = useRef<HTMLButtonElement>(null);
   const detailCapsuleRef = useRef<HTMLDivElement>(null);
   const rightCapsuleRef = useRef<HTMLDivElement>(null);
   const threadActionsHostRef = useRef<HTMLDivElement | null>(null);
@@ -178,15 +219,19 @@ export function WorkspaceTopBar({
 
   const inChat = view === "chat";
   const visiblePanes = Array.from(visibleSessionKeys).flatMap(key => intelligence.byKey.get(key) ?? []);
-  const isSplitChat = inChat && visiblePanes.length > 1;
+  const activeGroupPanes = groupPanes && groupPanes.length > 0 ? groupPanes : visiblePanes;
+  const isSplitChat = inChat && !mobile && visiblePanes.length > 1;
+  const isCompactSplitChat = inChat && mobile && activeGroupPanes.length > 1;
   const activeKey = activeSession?.session.key ?? null;
+  const renameKey = activeSession?.session.kind === "channel" ? null : activeKey;
+  const activeGroupIndex = Math.max(0, activeGroupPanes.findIndex(pane => pane.session.key === activeKey));
 
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const renameButton = useRef<HTMLButtonElement>(null);
   const pendingMenuRename = useRef<string | null>(null);
-  const mobileMenuButton = useRef<HTMLButtonElement>(null);
-  if (editingKey && (!inChat || editingKey !== activeKey)) setEditingKey(null);
-  const editing = editingKey !== null && editingKey === activeKey;
+  const globalMenuButton = useRef<HTMLButtonElement>(null);
+  if (editingKey && (!inChat || editingKey !== renameKey)) setEditingKey(null);
+  const editing = editingKey !== null && editingKey === renameKey;
   const editor = editing && activeSession && (
     <div className="host-no-drag relative min-w-0 max-w-md flex-1 leading-normal [&_[role=alert]]:absolute [&_[role=alert]]:rounded-md [&_[role=alert]]:bg-background">
       <SidebarTopicRename key={editingKey} title={activeSession.title}
@@ -194,7 +239,7 @@ export function WorkspaceTopBar({
         onClose={reason => {
           setEditingKey(current => current === editingKey ? null : current);
           if (mobile || reason === "cancel") {
-            requestAnimationFrame(() => (mobile ? mobileMenuButton : renameButton).current?.focus());
+            requestAnimationFrame(() => (mobile ? globalMenuButton : renameButton).current?.focus());
           }
         }} />
     </div>
@@ -202,15 +247,77 @@ export function WorkspaceTopBar({
   function sessionTitle(pane: EnrichedSession) {
     const key = pane.session.key;
     const current = key === activeKey;
+    if (current && !renameKey) return <span key={key} className="min-w-0 truncate font-medium text-foreground/90">{pane.title}</span>;
+    if (isSplitChat) {
+      return (
+        <div
+          key={key}
+          className={cn(
+            "group/pane host-no-drag relative isolate inline-flex h-7 max-w-[10.5rem] min-w-0 items-center gap-0.5 rounded-full transition-colors xl:max-w-[13.5rem]",
+            onDetachPane ? "ps-3 pe-1" : "px-3",
+            current
+              ? "text-foreground"
+              : "text-muted-foreground/75 hover:bg-foreground/[0.045] hover:text-foreground dark:hover:bg-white/[0.06]",
+          )}
+        >
+          {current ? (
+            <SegmentedHighlight
+              layoutId="topbar-split-pill"
+              className="pointer-events-none absolute inset-0 -z-[1] rounded-full bg-foreground/[0.075] dark:bg-white/[0.11]"
+            />
+          ) : null}
+          <HoverHint content={t("chat.doubleClickRename")} side="bottom" enabled={current}>
+            <button
+              type="button"
+              ref={current ? renameButton : undefined}
+              aria-current={current ? "page" : undefined}
+              aria-keyshortcuts={current ? "F2" : undefined}
+              aria-label={current ? `${t("chat.rename")}: ${pane.title}` : undefined}
+              className={cn(
+                "min-w-0 flex-1 select-none truncate text-start focus-visible:outline-none",
+                current ? "cursor-text font-medium text-foreground" : "cursor-pointer",
+              )}
+              onClick={event => {
+                if (!current) onSelectSession(key);
+                else if (event.detail === 0) setEditingKey(key);
+              }}
+              onDoubleClick={() => { if (current) setEditingKey(key); }}
+              onKeyDown={event => { if (current && event.key === "F2") { event.preventDefault(); setEditingKey(key); } }}
+            >
+              {pane.title}
+            </button>
+          </HoverHint>
+          {onDetachPane ? (
+            <HoverHint
+              content={t("workbench.detachPaneHint", { defaultValue: "Remove from split (keeps topic)" })}
+              side="bottom"
+            >
+              <button
+                type="button"
+                data-testid={`topbar-detach-pane-${key}`}
+                aria-label={t("workbench.detachPaneNamed", { defaultValue: "Remove {{title}} from split", title: pane.title })}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onDetachPane(key);
+                }}
+                className={cn(
+                  "icon-action inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-muted-foreground/70 transition-[opacity,background-color,color,scale] duration-150 motion-reduce:transition-none hover:bg-foreground/[0.08] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none dark:hover:bg-white/[0.12]",
+                  current ? "opacity-80" : "opacity-0 group-hover/pane:opacity-100",
+                )}
+              >
+                <X className="h-3 w-3" aria-hidden />
+              </button>
+            </HoverHint>
+          ) : null}
+        </div>
+      );
+    }
     return <HoverHint key={key} content={t("chat.doubleClickRename")} side="bottom" enabled={current}>
       <button type="button" ref={current ? renameButton : undefined}
-        aria-current={isSplitChat && current ? "page" : undefined}
         aria-keyshortcuts={current ? "F2" : undefined}
         aria-label={current ? `${t("chat.rename")}: ${pane.title}` : undefined}
-        className={cn("host-no-drag h-7 min-w-0 select-none truncate text-start",
-          isSplitChat ? "max-w-[9rem] rounded-md px-2 transition-colors xl:max-w-[12rem]" : "rounded-sm",
-          current ? "cursor-text font-medium text-foreground/90" : "text-muted-foreground/70 hover:text-foreground",
-          isSplitChat && current && "bg-foreground/[0.055] dark:bg-white/[0.08]")}
+        className={cn("host-no-drag h-7 min-w-0 select-none truncate rounded-sm text-start",
+          current ? "cursor-text font-medium text-foreground/90" : "text-muted-foreground/70 hover:text-foreground")}
         onClick={event => {
           if (!current) onSelectSession(key);
           else if (event.detail === 0) setEditingKey(key);
@@ -232,14 +339,16 @@ export function WorkspaceTopBar({
     ? t("workspace.navigation.lightMode")
     : t("workspace.navigation.darkMode");
 
+  const channelChat = activeSession?.session.kind === "channel";
+  const inChannelWorkspace = (inChat && channelChat) || (view === "overview" && typeof overviewScope === "object" && isChannelWorkspace(overviewScope.projectId));
+  const activeScope: OverviewScope = activeSession ? { projectId: activeSession.project.id } : "all";
   const currentProjectSessions = useMemo(() => {
-    if (!activeSession) return intelligence.open;
-    const match = intelligence.projects.find((group) => group.project.id === activeSession.project.id);
-    return match ? match.openSessions : intelligence.open;
+    if (!activeSession) return intelligence.open.filter(item => item.session.kind !== "channel");
+    return intelligence.projects.find(group => group.project.id === activeSession.project.id)?.openSessions ?? [];
   }, [activeSession, intelligence.open, intelligence.projects]);
 
   const otherSessions = currentProjectSessions.filter(item => item.session.key !== activeKey).slice(0, 20);
-  const otherTemporarySessions = temporarySessions.filter(item => item.key !== activeTemporaryKey);
+  const otherTemporarySessions = channelChat ? [] : temporarySessions.filter(item => item.key !== activeTemporaryKey);
   const hasSwitchTarget = otherSessions.length > 0 || otherTemporarySessions.length > 0;
   if (switcherOpen && !hasSwitchTarget) setSwitcherOpen(false);
 
@@ -252,7 +361,7 @@ export function WorkspaceTopBar({
         onSelect={() => onSelectSession(item.session.key)}
         className={cn(isCurrent && "font-medium text-foreground")}
       >
-        <MutedHandleBadge handle={item.session.handle} />
+        <MenuSessionHandle handle={item.session.handle} />
         <span className="min-w-0 flex-1 truncate">{item.title}</span>
         {item.attention !== "idle" ? <SessionStatusDot state={item.attention} size="sm" /> : null}
         {isCurrent ? <Check className="h-3.5 w-3.5 shrink-0 text-foreground/85" aria-hidden /> : null}
@@ -260,9 +369,33 @@ export function WorkspaceTopBar({
     );
   };
 
+  const startNewTopicInProject = (project: EnrichedSession["project"] | null) => {
+    if (project && !project.isGeneral && project.path) {
+      if (onNewChatInProject) onNewChatInProject(project.path, project.name);
+      else onNewChat();
+      return;
+    }
+    if (project && onNewChatInProject) {
+      onNewChatInProject();
+      return;
+    }
+    onNewChat();
+  };
+
+  const newTopicMenuItem = (project: EnrichedSession["project"] | null) => isChannelWorkspace(project?.id) ? null : (
+    <DropdownMenuItem
+      onSelect={() => startNewTopicInProject(project)}
+      className="font-medium text-foreground/85 focus:text-foreground"
+    >
+      <ComposeIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />
+      <span className="min-w-0 flex-1 truncate">{t("sidebar.newChat")}</span>
+    </DropdownMenuItem>
+  );
+
   const switcher = hasSwitchTarget && (
     <BreadcrumbMenu label={t("workspace.navigation.switchSession")} open={switcherOpen} onOpenChange={setSwitcherOpen}
       testId="topbar-session-switcher" className="w-[17rem] max-h-[min(var(--radix-dropdown-menu-content-available-height),20rem)]">
+      {switcherOpen ? newTopicMenuItem(activeSession?.project ?? null) : null}
       {switcherOpen && otherTemporarySessions.length > 0 ? (
         <>
           {otherTemporarySessions.map((session) => {
@@ -300,27 +433,12 @@ export function WorkspaceTopBar({
         .filter((group) => group.openSessions.length > 0 || group.project.id === activeSession?.project.id)
         .map((group) => {
           const isCurrentProject = group.project.id === activeSession?.project.id;
-          if (group.openSessions.length === 0) {
-            return (
-              <DropdownMenuItem
-                key={group.project.id}
-                onSelect={() => onOpenOverview(group.project.id)}
-                className={cn(
-                  "gap-2 rounded-[9px] py-1.5",
-                  isCurrentProject ? "font-medium text-foreground" : "text-foreground/70 focus:text-foreground",
-                )}
-              >
-                <span className="min-w-0 flex-1 truncate">{group.project.name}</span>
-                {isCurrentProject ? <Check className="h-3.5 w-3.5 shrink-0 text-foreground/80" aria-hidden /> : null}
-              </DropdownMenuItem>
-            );
-          }
           return (
             <DropdownMenuSub key={group.project.id}>
               <DropdownMenuSubTrigger
                 onClick={() => {
                   setRootMenuOpen(false);
-                  onOpenOverview(group.project.id);
+                  onOpenOverview({ projectId: group.project.id });
                 }}
                 className={cn(
                   "gap-2 rounded-[9px] py-1.5",
@@ -330,6 +448,7 @@ export function WorkspaceTopBar({
                 <span className="min-w-0 flex-1 truncate">{group.project.name}</span>
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent className="zen-no-scrollbar w-[17rem] max-h-[min(var(--radix-dropdown-menu-content-available-height),20rem)]">
+                {newTopicMenuItem(group.project)}
                 {group.openSessions.slice(0, 20).map(sessionMenuItem)}
               </DropdownMenuSubContent>
             </DropdownMenuSub>
@@ -338,17 +457,25 @@ export function WorkspaceTopBar({
     </BreadcrumbMenu>
   );
 
+  const currentSurfaceKey = view === "apps"
+    ? (activeSettingsSection === "skills" || activeSettingsSection === "channels" ? activeSettingsSection : "apps")
+    : view;
+  const openSkills = onOpenSkills ?? onOpenApps;
+  const openChannels = onOpenChannels ?? onOpenApps;
   const surfaces = [
-    { id: "overview", label: homeHintLabel, onClick: () => onOpenOverview(null) },
+    ...(onBackToChat ? [{ id: "chat", label: t("settings.backToChat"), onClick: onBackToChat }] : []),
+    { id: "overview", label: homeHintLabel, onClick: () => onOpenOverview("all") },
     { id: "apps", label: t("sidebar.apps"), onClick: onOpenApps },
+    { id: "skills", label: t("settings.nav.skills"), onClick: openSkills },
+    { id: "channels", label: t("settings.nav.channels"), onClick: openChannels },
     { id: "automations", label: t("sidebar.automations"), onClick: onOpenAutomations },
     ...(hostPicker || view === "remote" ? [{ id: "remote", label: t("remote.title"), onClick: view === "remote" ? undefined : hostPicker?.manage }] : []),
     { id: "settings", label: t("sidebar.settings"), onClick: onOpenSettings },
   ];
   const surfacesMenuContent = rootMenuOpen && !inChat && (
-    <DropdownMenuContent align="start" sideOffset={8} className="zen-no-scrollbar w-44">
+    <DropdownMenuContent align="start" sideOffset={8} className="zen-no-scrollbar w-48">
       {surfaces.map((item) => {
-        const isCurrent = view === item.id;
+        const isCurrent = currentSurfaceKey === item.id;
         return (
           <DropdownMenuItem
             key={item.id}
@@ -367,12 +494,18 @@ export function WorkspaceTopBar({
     </DropdownMenuContent>
   );
 
+  const activeLocaleCode = currentLocale();
+  const activeLocaleOption = supportedLocales.find((option) => option.code === activeLocaleCode) ?? supportedLocales[0];
+
   const breadcrumbArrowClass = "host-no-drag group/crumb inline-flex h-6 w-5 shrink-0 items-center justify-center rounded-full text-muted-foreground/55 transition-colors duration-150 hover:bg-foreground/[0.055] hover:text-foreground data-[state=open]:text-foreground dark:hover:bg-white/[0.09] focus-visible:outline-none";
   const showHoverSessionDetail = Boolean(inChat && activeSession && !mobile && !isSplitChat);
+  const hideSessionDetailAtRest = showHoverSessionDetail && activeDialoguesPinned;
   const canDragTitlebar = hostChromeInset || (typeof window !== "undefined" && Boolean(window.webkit?.messageHandlers?.nanobotTitlebarDrag));
   const hasChatBreadcrumb = Boolean(inChat && (activeSession || activeTemporaryTitle));
   const hasSurfaceBreadcrumb = view === "settings" || view === "apps" || view === "automations" || view === "remote";
+  const showBackToChat = hasSurfaceBreadcrumb && Boolean(onBackToChat);
   useLiquidGlass(leftCapsuleRef, { rim: "along", refract: true });
+  useLiquidGlass(backCapsuleRef, { rim: "along", refract: true, enabled: showBackToChat });
   useLiquidGlass(detailCapsuleRef, { rim: "along", refract: true, enabled: showHoverSessionDetail });
   useLiquidGlass(rightCapsuleRef, { rim: "along", refract: true });
 
@@ -403,15 +536,27 @@ export function WorkspaceTopBar({
 
       {/* Left: Cat Mark + Interactive Arrow Breadcrumb floating glass capsule */}
       {(() => {
-        const LeftRegion = hasChatBreadcrumb ? "nav" : "div";
+        const leftCapsuleExpanded = hasChatBreadcrumb || hasSurfaceBreadcrumb;
+        const leftCapsuleEndPadding = !leftCapsuleExpanded
+          ? "px-0"
+          : mobile && inChat && (activeSession || activeTemporaryTitle)
+            ? (isCompactSplitChat || (!activeSession && Boolean(activeTemporaryKey && onCloseTemporaryChat)) ? "pe-1" : "pe-3.5")
+            : hasSurfaceBreadcrumb
+              ? "pe-3.5"
+              : inChat && activeSession
+                ? (isSplitChat ? (hasSwitchTarget ? "pe-2" : "pe-1") : showHoverSessionDetail ? "pe-0" : "pe-3.5")
+                : inChat && activeTemporaryTitle
+                  ? ((activeTemporaryKey && onCloseTemporaryChat) || hasSwitchTarget ? "pe-2" : "pe-3.5")
+                  : "pe-3.5";
         return (
-      <LeftRegion
+      <div
+        role={hasChatBreadcrumb ? "navigation" : undefined}
         aria-label={hasChatBreadcrumb ? t("workspace.navigation.breadcrumb") : undefined}
         className={cn(
           "relative z-20 flex min-w-0 items-center gap-1.5",
-          showHoverSessionDetail ? "session-crumb-region" : "flex-1",
+          hideSessionDetailAtRest ? "session-crumb-region" : !showHoverSessionDetail && "flex-1",
         )}
-        data-menu-open={rootMenuOpen || switcherOpen || editing || undefined}
+        data-menu-open={hideSessionDetailAtRest && (rootMenuOpen || switcherOpen || editing) ? true : undefined}
         onMouseDown={dragWindowFromBackground}
       >
         <div
@@ -419,7 +564,9 @@ export function WorkspaceTopBar({
           data-testid="topbar-left-capsule"
           className={cn(
             "liquid-glass-capsule host-no-drag pointer-events-auto inline-flex h-9 max-w-full shrink items-center gap-0.5 rounded-full transition-colors",
-            hasChatBreadcrumb || hasSurfaceBreadcrumb ? "min-w-0 px-1.5 pr-2.5" : "w-9 shrink-0 justify-center px-0",
+            leftCapsuleExpanded
+              ? cn("min-w-0 ps-0.5 md:ps-1", leftCapsuleEndPadding)
+              : "w-9 shrink-0 justify-center px-0",
           )}
         >
         <HoverHint
@@ -439,13 +586,13 @@ export function WorkspaceTopBar({
             aria-label={homeHintLabel}
             aria-keyshortcuts={sidebarShortcutAria("overview")}
             aria-current={view === "overview" ? "page" : undefined}
-            onClick={() => onOpenOverview(null)}
-            className="host-no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-transform duration-150 hover:scale-[1.04] active:scale-[0.96] focus-visible:outline-none"
+            onClick={() => onOpenOverview("all")}
+            className="host-no-drag inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-transform duration-150 motion-reduce:transition-none motion-safe:active:scale-[0.96] focus-visible:outline-none md:h-7 md:w-7"
           >
             <img
               src="/brand/nanobot_mark.svg"
               alt=""
-              className="h-[23px] w-[23px] shrink-0 select-none object-contain"
+              className="h-[21px] w-[21px] shrink-0 select-none object-contain"
               draggable={false}
             />
           </button>
@@ -453,25 +600,84 @@ export function WorkspaceTopBar({
 
         {/* Compact mobile session title when in chat (< md) */}
         {mobile && inChat && (activeSession || activeTemporaryTitle) ? (
-          <div className="flex min-w-0 flex-1 items-center gap-0.5 text-[13px] md:hidden">
+          <div className="flex min-w-0 flex-1 items-center gap-1 text-[13px] md:hidden">
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/45" />
             {mobile && editor ? editor : <button
               type="button"
-              onClick={() => onOpenOverview(activeSession?.project.id ?? null)}
-              className="host-no-drag inline-flex min-w-0 items-baseline gap-1.5 py-0.5 font-medium text-foreground/85 transition-colors hover:text-foreground"
+              onClick={() => onOpenOverview(activeScope)}
+              className="host-no-drag inline-flex min-w-0 items-baseline gap-1.5 py-1 font-medium text-foreground/85 transition-colors hover:text-foreground"
             >
               <MutedHandleBadge handle={activeSession?.session.handle} />
               <span className="truncate">
                 {activeSession ? activeSession.title : activeTemporaryTitle}
               </span>
             </button>}
+            {isCompactSplitChat ? (
+              <DropdownMenu modal={false}>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    data-testid="topbar-compact-pane-switcher"
+                    aria-label={t("workbench.switchPane", {
+                      defaultValue: "Switch split pane ({{current}} of {{total}})",
+                      current: activeGroupIndex + 1,
+                      total: activeGroupPanes.length,
+                    })}
+                    className="host-no-drag inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-foreground/[0.06] ps-2 pe-2.5 text-[11.5px] font-medium tabular-nums text-foreground/85 transition-colors hover:bg-foreground/[0.1] dark:bg-white/[0.09]"
+                  >
+                    <Columns2 className="h-3 w-3 shrink-0" aria-hidden />
+                    <RollingNumber
+                      value={`${activeGroupIndex + 1}/${activeGroupPanes.length}`}
+                      numericValue={activeGroupIndex + 1}
+                    />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" sideOffset={8} className="w-60">
+                  {activeGroupPanes.map((pane) => {
+                    const isCurrent = pane.session.key === activeKey;
+                    return (
+                      <div key={pane.session.key} className="flex items-center gap-1">
+                        <DropdownMenuItem
+                          onSelect={() => onSelectSession(pane.session.key)}
+                          className={cn("min-w-0 flex-1 gap-2", isCurrent && "font-medium text-foreground")}
+                        >
+                          <MenuSessionHandle handle={pane.session.handle} />
+                          <span className="min-w-0 flex-1 truncate">{pane.title}</span>
+                          {isCurrent ? <Check className="h-3.5 w-3.5 shrink-0 text-foreground/85" aria-hidden /> : null}
+                        </DropdownMenuItem>
+                        {onDetachPane ? (
+                          <DropdownMenuItem
+                            aria-label={t("workbench.detachPaneNamed", { defaultValue: "Remove {{title}} from split", title: pane.title })}
+                            onSelect={() => onDetachPane(pane.session.key)}
+                            className="shrink-0 text-muted-foreground"
+                          >
+                            <X className="h-3.5 w-3.5" aria-hidden />
+                          </DropdownMenuItem>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : null}
+            {!activeSession && activeTemporaryKey && onCloseTemporaryChat ? (
+              <button
+                type="button"
+                data-testid="topbar-mobile-close-temporary"
+                aria-label={t("temporaryChat.closeAction", { title: activeTemporaryTitle ?? t("temporaryChat.title") })}
+                onClick={() => onCloseTemporaryChat(activeTemporaryKey)}
+                className="host-no-drag inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted-foreground/75 transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden />
+              </button>
+            ) : null}
           </div>
         ) : null}
 
         {hasSurfaceBreadcrumb ? (
           <nav
             aria-label={t("workspace.navigation.breadcrumb")}
-            className="flex min-w-0 translate-y-[1px] items-center gap-0.5 text-[13px] leading-normal"
+            className="flex min-w-0 items-center gap-0.5 text-[13px] leading-[1.25]"
           >
             <DropdownMenu modal={false} open={rootMenuOpen} onOpenChange={setRootMenuOpen}>
               <DropdownMenuTrigger asChild>
@@ -485,8 +691,8 @@ export function WorkspaceTopBar({
               </DropdownMenuTrigger>
               {surfacesMenuContent}
             </DropdownMenu>
-            <span className="truncate pl-0.5 font-medium text-foreground/90">
-              {surfaces.find(item => item.id === view)?.label}
+            <span className="truncate ps-0.5 font-medium text-foreground/90">
+              {surfaces.find(item => item.id === currentSurfaceKey)?.label}
             </span>
           </nav>
         ) : null}
@@ -494,13 +700,13 @@ export function WorkspaceTopBar({
         {/* Interactive breadcrumb in Chat (desktop) */}
         {inChat && (activeSession || activeTemporaryTitle) ? (
           <div
-            className={cn("hidden min-w-0 flex-1 translate-y-[1px] items-center gap-0.5 text-[13px] leading-normal md:flex", !editing && "overflow-hidden")}
+            className={cn("hidden min-w-0 flex-1 items-center gap-0.5 text-[13px] leading-normal md:flex", !editing && "overflow-hidden")}
           >
             {activeSession ? (
               <>
                 <button
                   type="button"
-                  onClick={() => onOpenOverview(activeSession.project.id)}
+                  onClick={() => onOpenOverview(activeScope)}
                   className="host-no-drag inline-flex h-7 max-w-[8rem] shrink-0 items-center truncate px-0.5 text-muted-foreground/80 transition-colors hover:text-foreground focus-visible:outline-none xl:max-w-[11rem]"
                 >
                   <span className="truncate">{activeSession.project.name}</span>
@@ -534,12 +740,27 @@ export function WorkspaceTopBar({
         ) : null}
         </div>
 
+        {showBackToChat && onBackToChat ? (
+          <button
+            ref={backCapsuleRef}
+            type="button"
+            data-testid="topbar-back-to-chat"
+            onClick={onBackToChat}
+            aria-label={t("settings.backToChat")}
+            className="group liquid-glass-capsule host-no-drag pointer-events-auto inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full text-[13px] font-medium leading-[1.25] text-foreground/85 transition-[color,transform] duration-150 hover:text-foreground motion-safe:active:scale-[0.97] motion-reduce:transition-none max-sm:w-9 max-sm:px-0 sm:ps-2.5 sm:pe-3.5"
+          >
+            <ArrowLeft className="h-3.5 w-3.5 shrink-0 transition-transform duration-150 [transition-timing-function:cubic-bezier(0.22,1,0.36,1)] motion-safe:group-hover:-translate-x-0.5 motion-reduce:transition-none rtl:rotate-180 motion-safe:rtl:group-hover:translate-x-0.5" aria-hidden />
+            <span className="hidden sm:inline">{t("settings.backToChat")}</span>
+          </button>
+        ) : null}
+
         {showHoverSessionDetail && activeSession ? (
           <div
             ref={detailCapsuleRef}
             data-edit-title={editing ? activeSession.title : undefined}
             className={cn(
-              "session-crumb-detail liquid-glass-capsule host-no-drag hidden h-9 min-w-0 items-center gap-2 rounded-full px-3 text-[13px] leading-normal md:inline-flex",
+              "session-crumb-detail liquid-glass-capsule host-no-drag pointer-events-auto hidden h-9 min-w-0 items-center gap-2 rounded-full ps-2.5 text-[13px] leading-normal md:inline-flex",
+              !editing && hasSwitchTarget ? "pe-2" : "pe-3.5",
               editing ? "min-w-[14rem] max-w-[min(24rem,calc(50vw-9rem))]" : "max-w-[min(19rem,max(10rem,calc(50vw-11rem)))]",
             )}
           >
@@ -550,20 +771,24 @@ export function WorkspaceTopBar({
             </span>}
           </div>
         ) : null}
-      </LeftRegion>
+      </div>
         );
       })()}
 
       <div className="pointer-events-auto flex h-9 shrink-0 items-center gap-2">
         <ActiveDialoguesPanel items={activeDialogues} mobile={mobile}
+          allowAutoPin={inChat && !isSplitChat}
+          activeKey={inChat ? (activeKey ?? activeTemporaryKey ?? null) : null}
           visibleKeys={inChat ? visibleSessionKeys : undefined}
           onSelectSession={onSelectSession}
-          onOpenOverview={view === "overview" ? undefined : () => onOpenOverview(null)} />
+          onTogglePinTopic={onTogglePinActiveDialogue}
+          onPinnedChange={setActiveDialoguesPinned}
+          onOpenOverview={view === "overview" ? undefined : () => onOpenOverview("all")} />
 
         <div
           ref={rightCapsuleRef}
           data-testid="topbar-right-capsule"
-          className="liquid-glass-capsule host-no-drag flex h-9 shrink-0 items-center gap-0.5 rounded-full px-1.5 max-md:min-w-9 max-md:justify-center max-md:px-1"
+          className="liquid-glass-capsule host-no-drag flex h-9 shrink-0 items-center gap-0.5 rounded-full px-1 max-md:min-w-9 max-md:justify-center max-md:px-0.5"
         >
         {/* Active thread actions (Session automations, prompt search, pane layout, add pane, archive) */}
         <div className="flex h-7 shrink-0 items-center gap-0.5 [&:not(:has(button))]:hidden">
@@ -592,14 +817,14 @@ export function WorkspaceTopBar({
           <span aria-hidden className="mx-1 hidden h-3.5 w-px shrink-0 bg-border/80 sm:inline-block" />
         </div>
 
-        {/* Quiet utility controls — gently recessed during active reading/chat on hover-capable devices */}
+        {/* Quiet utility controls — high-frequency actions + unified global menu */}
         <div
           className={cn(
             "flex h-7 items-center gap-0.5 transition-opacity duration-200",
             inChat && "media-hover:opacity-75 hover:opacity-100 focus-within:opacity-100 group-hover/topbar:opacity-100",
           )}
         >
-          <HoverHint
+          {!inChannelWorkspace && <HoverHint
             side="bottom"
             content={
               <span className="flex items-center gap-3">
@@ -619,13 +844,13 @@ export function WorkspaceTopBar({
               aria-keyshortcuts={sidebarShortcutAria("newChat")}
               onClick={onNewChat}
               className={cn(
-                "host-no-drag h-7 w-7 rounded-full p-0 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.09]",
+                "host-no-drag h-8 w-8 rounded-full p-0 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.09] md:h-7 md:w-7",
                 inChat && "hidden md:inline-flex",
               )}
             >
               <ComposeIcon className="h-4 w-4" />
             </Button>
-          </HoverHint>
+          </HoverHint>}
 
           <HoverHint
             side="bottom"
@@ -662,201 +887,212 @@ export function WorkspaceTopBar({
             className="!min-h-0 !min-w-0 hidden h-7 w-7 rounded-full p-0 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.09] md:inline-flex [&_span[aria-hidden]]:ring-background [&_svg]:h-4 [&_svg]:w-4"
           />
 
-          {/* Mobile (< md) overflow menu so Chat actions + Search, Host, Apps, Automations, Settings & Theme stay uncluttered */}
-          <div className="flex items-center md:hidden">
-            <DropdownMenu open={mobileMenuOpen} onOpenChange={(next) => {
-              if (next) {
-                setHasPromptNavigator(Boolean(threadActionsHostRef.current?.querySelector("[data-prompt-navigator-available]")));
-                setHasSessionInfo(Boolean(threadActionsHostRef.current?.querySelector("[data-session-info-trigger]")));
-              }
-              setMobileMenuOpen(next);
-            }}>
+          {/* Unified Global Navigation & Preferences Menu (desktop + mobile) */}
+          <DropdownMenu open={globalMenuOpen} onOpenChange={(next) => {
+            if (next) {
+              setHasPromptNavigator(Boolean(threadActionsHostRef.current?.querySelector("[data-prompt-navigator-available]")));
+              setHasSessionInfo(Boolean(threadActionsHostRef.current?.querySelector("[data-session-info-trigger]")));
+              onSettingsIntent?.();
+            }
+            setGlobalMenuOpen(next);
+          }}>
+            <HoverHint content={t("common.more")} side="bottom" enabled={!globalMenuOpen}>
               <DropdownMenuTrigger asChild>
                 <button
                   type="button"
-                  ref={mobileMenuButton}
-                  data-testid="topbar-mobile-menu"
+                  ref={globalMenuButton}
+                  data-testid="topbar-global-menu"
                   aria-label={t("common.more")}
-                  className="icon-action host-no-drag relative inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground data-[state=open]:text-foreground dark:hover:bg-white/[0.09] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                  onPointerEnter={onSettingsIntent}
+                  onFocus={onSettingsIntent}
+                  className={cn(
+                    "icon-action host-no-drag relative inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors hover:bg-foreground/[0.06] hover:text-foreground data-[state=open]:bg-foreground/[0.06] data-[state=open]:text-foreground dark:hover:bg-white/[0.09] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 md:h-7 md:w-7",
+                    hasSurfaceBreadcrumb ? "text-foreground" : "text-muted-foreground",
+                  )}
                 >
                   <MoreHorizontal className="h-4 w-4" aria-hidden />
+                  {hasSurfaceBreadcrumb ? (
+                    <span
+                      aria-hidden
+                      className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-foreground/75"
+                    />
+                  ) : null}
                 </button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-48" onCloseAutoFocus={event => {
-                if (pendingMenuRename.current) {
-                  event.preventDefault();
-                  setEditingKey(pendingMenuRename.current);
-                  pendingMenuRename.current = null;
-                }
-              }}>
-                {inChat ? (
-                  <>
-                    <DropdownMenuItem onSelect={onNewChat}>
-                      <ComposeIcon className="h-3.5 w-3.5" />
-                      {t("sidebar.newChat")}
+            </HoverHint>
+            <DropdownMenuContent align="end" sideOffset={8} className="w-56" onCloseAutoFocus={event => {
+              if (pendingMenuRename.current) {
+                event.preventDefault();
+                setEditingKey(pendingMenuRename.current);
+                pendingMenuRename.current = null;
+              }
+            }}>
+              {mobile && inChat ? (
+                <>
+                  {!inChannelWorkspace && <DropdownMenuItem onSelect={onNewChat}>
+                    <ComposeIcon className="h-3.5 w-3.5" />
+                    {t("sidebar.newChat")}
+                  </DropdownMenuItem>}
+                  {hasPromptNavigator ? (
+                    <DropdownMenuItem onSelect={() => requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("nanobot:open-prompt-navigator")))}>
+                      <PromptNavigationIcon className="h-3.5 w-3.5" />
+                      {t("thread.promptNavigator.open")}
                     </DropdownMenuItem>
-                    {hasPromptNavigator ? (
-                      <DropdownMenuItem onSelect={() => requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("nanobot:open-prompt-navigator")))}>
-                        <PromptNavigationIcon className="h-3.5 w-3.5" />
-                        {t("thread.promptNavigator.open")}
-                      </DropdownMenuItem>
-                    ) : null}
-                    {hasSessionInfo ? (
-                      <DropdownMenuItem onSelect={() => requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("nanobot:open-session-info")))}>
-                        <CalendarClock className="h-3.5 w-3.5" />
-                        {t("thread.sessionInfo.automations")}
-                      </DropdownMenuItem>
-                    ) : null}
-                    {activeKey && <DropdownMenuItem onSelect={() => { pendingMenuRename.current = activeKey; }}>
+                  ) : null}
+                  {hasSessionInfo ? (
+                    <DropdownMenuItem onSelect={() => requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("nanobot:open-session-info")))}>
+                      <CalendarClock className="h-3.5 w-3.5" />
+                      {t("thread.sessionInfo.automations")}
+                    </DropdownMenuItem>
+                  ) : null}
+                  {renameKey ? (
+                    <DropdownMenuItem onSelect={() => { pendingMenuRename.current = renameKey; }}>
                       <Pencil className="h-3.5 w-3.5" />
                       {t("chat.rename")}
-                    </DropdownMenuItem>}
-                    {archiveActive ? (
-                      <DropdownMenuItem onSelect={archiveActive}>
-                        <ArchiveActionIcon className="h-3.5 w-3.5" aria-hidden />
-                        {archiveLabel}
-                      </DropdownMenuItem>
-                    ) : null}
-                    <DropdownMenuSeparator />
-                  </>
-                ) : null}
-                <DropdownMenuItem onSelect={onOpenSearch}>
-                  <SearchIcon className="h-3.5 w-3.5" />
-                  {t("sidebar.searchAria")}
-                </DropdownMenuItem>
-                <HostSwitcherMenuItem onOpenSheet={() => setHostSheetOpen(true)} />
-                <DropdownMenuItem onSelect={onOpenApps}>
-                  <AppsIcon className="h-3.5 w-3.5" />
-                  {t("sidebar.apps")}
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={onOpenAutomations}>
-                  <AutomationsIcon className="h-3.5 w-3.5" />
-                  {t("sidebar.automations")}
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={onOpenSettings}>
-                  <SettingsIcon className="h-3.5 w-3.5" />
-                  {t("sidebar.settings")}
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onSelect={onToggleTheme}>
-                  <ThemeToggleIcon theme={theme} className="h-3.5 w-3.5" />
-                  {themeToggleLabel}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-            <HostSwitcherSheet open={hostSheetOpen} onOpenChange={setHostSheetOpen} />
-          </div>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {!activeSession && activeTemporaryKey && onCloseTemporaryChat ? (
+                    <DropdownMenuItem onSelect={() => onCloseTemporaryChat(activeTemporaryKey)}>
+                      <X className="h-3.5 w-3.5" />
+                      {t("temporaryChat.closeAction", { title: activeTemporaryTitle ?? t("temporaryChat.title") })}
+                    </DropdownMenuItem>
+                  ) : null}
+                  {archiveActive ? (
+                    <DropdownMenuItem onSelect={archiveActive}>
+                      <ArchiveActionIcon className="h-3.5 w-3.5" aria-hidden />
+                      {archiveLabel}
+                    </DropdownMenuItem>
+                  ) : null}
+                  <DropdownMenuSeparator />
+                </>
+              ) : null}
+              {!mobile && inChat && archiveActive ? (
+                <>
+                  <DropdownMenuItem onSelect={archiveActive}>
+                    <ArchiveActionIcon className="h-3.5 w-3.5" aria-hidden />
+                    {archiveLabel}
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                </>
+              ) : null}
+              {mobile ? (
+                <>
+                  <DropdownMenuItem onSelect={onOpenSearch}>
+                    <SearchIcon className="h-3.5 w-3.5" />
+                    {t("sidebar.searchAria")}
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                </>
+              ) : null}
 
-          <div className="hidden h-7 items-center gap-0.5 md:flex">
-            <HoverHint
-              side="bottom"
-              content={
-                <span className="flex items-center gap-3">
-                  <span>{t("sidebar.apps")}</span>
-                  <kbd className="font-sans text-muted-foreground">
+              <DropdownMenuItem
+                aria-current={currentSurfaceKey === "channels" ? "page" : undefined}
+                onSelect={openChannels}
+                className={cn(currentSurfaceKey === "channels" && "font-medium text-foreground")}
+              >
+                <MessageCircleMore className="h-3.5 w-3.5" />
+                <span className="min-w-0 flex-1 truncate">{t("settings.nav.channels")}</span>
+                {currentSurfaceKey === "channels" ? <Check className="h-3.5 w-3.5 shrink-0" aria-hidden /> : null}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                aria-current={currentSurfaceKey === "apps" ? "page" : undefined}
+                aria-keyshortcuts={sidebarShortcutAria("apps")}
+                onSelect={onOpenApps}
+                className={cn(currentSurfaceKey === "apps" && "font-medium text-foreground")}
+              >
+                <AppsIcon className="h-3.5 w-3.5" />
+                <span className="min-w-0 flex-1 truncate">{t("sidebar.apps")}</span>
+                {currentSurfaceKey === "apps" ? (
+                  <Check className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                ) : (
+                  <kbd className="ml-auto font-sans text-[11px] text-muted-foreground/75">
                     {sidebarShortcutLabel("apps", apple)}
                   </kbd>
-                </span>
-              }
-            >
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={t("sidebar.apps")}
-                aria-keyshortcuts={sidebarShortcutAria("apps")}
-                aria-current={view === "apps" ? "page" : undefined}
-                onClick={onOpenApps}
-                onPointerEnter={onSettingsIntent}
-                onFocus={onSettingsIntent}
-                className={cn(
-                  "host-no-drag h-7 w-7 rounded-full p-0 hover:bg-foreground/[0.06] dark:hover:bg-white/[0.09]",
-                  view === "apps"
-                    ? "text-foreground"
-                    : "text-muted-foreground hover:text-foreground",
                 )}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                aria-current={currentSurfaceKey === "skills" ? "page" : undefined}
+                onSelect={openSkills}
+                className={cn(currentSurfaceKey === "skills" && "font-medium text-foreground")}
               >
-                <AppsIcon className="h-4 w-4" />
-              </Button>
-            </HoverHint>
-
-            <HoverHint
-              side="bottom"
-              content={
-                <span className="flex items-center gap-3">
-                  <span>{t("sidebar.automations")}</span>
-                  <kbd className="font-sans text-muted-foreground">
+                <SkillsIcon className="h-3.5 w-3.5" />
+                <span className="min-w-0 flex-1 truncate">{t("settings.nav.skills")}</span>
+                {currentSurfaceKey === "skills" ? <Check className="h-3.5 w-3.5 shrink-0" aria-hidden /> : null}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                aria-current={currentSurfaceKey === "automations" ? "page" : undefined}
+                aria-keyshortcuts={sidebarShortcutAria("automations")}
+                onSelect={onOpenAutomations}
+                className={cn(currentSurfaceKey === "automations" && "font-medium text-foreground")}
+              >
+                <AutomationsIcon className="h-3.5 w-3.5" />
+                <span className="min-w-0 flex-1 truncate">{t("sidebar.automations")}</span>
+                {currentSurfaceKey === "automations" ? (
+                  <Check className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                ) : (
+                  <kbd className="ml-auto font-sans text-[11px] text-muted-foreground/75">
                     {sidebarShortcutLabel("automations", apple)}
                   </kbd>
-                </span>
-              }
-            >
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={t("sidebar.automations")}
-                aria-keyshortcuts={sidebarShortcutAria("automations")}
-                aria-current={view === "automations" ? "page" : undefined}
-                onClick={onOpenAutomations}
-                onPointerEnter={onSettingsIntent}
-                onFocus={onSettingsIntent}
-                className={cn(
-                  "host-no-drag h-7 w-7 rounded-full p-0 hover:bg-foreground/[0.06] dark:hover:bg-white/[0.09]",
-                  view === "automations"
-                    ? "text-foreground"
-                    : "text-muted-foreground hover:text-foreground",
                 )}
-              >
-                <AutomationsIcon className="h-4 w-4" />
-              </Button>
-            </HoverHint>
+              </DropdownMenuItem>
 
-            <HoverHint
-              side="bottom"
-              content={
-                <span className="flex items-center gap-3">
-                  <span>{t("sidebar.settings")}</span>
-                  <kbd className="font-sans text-muted-foreground">
+              <DropdownMenuSeparator />
+
+              <DropdownMenuItem
+                aria-current={currentSurfaceKey === "settings" ? "page" : undefined}
+                aria-keyshortcuts={sidebarShortcutAria("settings")}
+                onSelect={onOpenSettings}
+                className={cn(currentSurfaceKey === "settings" && "font-medium text-foreground")}
+              >
+                <SettingsIcon className="h-3.5 w-3.5" />
+                <span className="min-w-0 flex-1 truncate">{t("sidebar.settings")}</span>
+                {currentSurfaceKey === "settings" ? (
+                  <Check className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                ) : (
+                  <kbd className="ml-auto font-sans text-[11px] text-muted-foreground/75">
                     {sidebarShortcutLabel("settings", apple)}
                   </kbd>
-                </span>
-              }
-            >
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={t("sidebar.settings")}
-                aria-keyshortcuts={sidebarShortcutAria("settings")}
-                aria-current={view === "settings" ? "page" : undefined}
-                onClick={onOpenSettings}
-                onPointerEnter={onSettingsIntent}
-                onFocus={onSettingsIntent}
-                className={cn(
-                  "host-no-drag h-7 w-7 rounded-full p-0 hover:bg-foreground/[0.06] dark:hover:bg-white/[0.09]",
-                  view === "settings"
-                    ? "text-foreground"
-                    : "text-muted-foreground hover:text-foreground",
                 )}
-              >
-                <SettingsIcon className="h-4 w-4" />
-              </Button>
-            </HoverHint>
+              </DropdownMenuItem>
+              <HostSwitcherMenuItem onOpenSheet={() => setHostSheetOpen(true)} />
 
-            <HoverHint content={themeToggleLabel} side="bottom">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={themeToggleLabel}
-                onClick={onToggleTheme}
-                className="host-no-drag h-7 w-7 rounded-full p-0 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.09]"
-              >
-                <ThemeToggleIcon theme={theme} className="h-4 w-4" />
-              </Button>
-            </HoverHint>
-          </div>
+              <DropdownMenuSeparator />
+
+              <DropdownMenuItem onSelect={onToggleTheme}>
+                <ThemeToggleIcon theme={theme} className="h-3.5 w-3.5" />
+                <span className="min-w-0 flex-1 truncate">{themeToggleLabel}</span>
+              </DropdownMenuItem>
+
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger className="gap-2">
+                  <Globe2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">{t("settings.rows.language")}</span>
+                  <span className="shrink-0 text-[11px] text-muted-foreground/80">
+                    {activeLocaleOption?.nativeLabel}
+                  </span>
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="zen-no-scrollbar max-h-[min(var(--radix-dropdown-menu-content-available-height),20rem)] w-44">
+                  {supportedLocales.map((option) => {
+                    const selected = option.code === activeLocaleCode;
+                    return (
+                      <DropdownMenuItem
+                        key={option.code}
+                        onSelect={() => {
+                          if (selected) persistLocale(option.code);
+                          else void setAppLanguage(option.code as SupportedLocale);
+                        }}
+                        className={cn(selected && "font-medium text-foreground")}
+                      >
+                        <span className="min-w-0 flex-1 truncate">{option.nativeLabel}</span>
+                        {selected ? <Check className="h-3.5 w-3.5 shrink-0" aria-hidden /> : null}
+                      </DropdownMenuItem>
+                    );
+                  })}
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <HostSwitcherSheet open={hostSheetOpen} onOpenChange={setHostSheetOpen} />
         </div>
         </div>
       </div>

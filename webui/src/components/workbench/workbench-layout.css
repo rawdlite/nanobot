@@ -47,8 +47,8 @@
     --sidebar-top-inset: 3.125rem;
   }
   .workbench-split-clear {
-    padding-top: var(--topbar-overlay-inset, 0px);
-    --sidebar-top-inset: 0.5rem;
+    --pane-topbar-inset: var(--topbar-overlay-inset, 0px);
+    --sidebar-top-inset: var(--topbar-overlay-inset, 0px);
   }
   .context-expanded-overlay[data-state="open"] {
     animation: context-backdrop-in 250ms ease-out;
@@ -70,8 +70,8 @@
   /* A split needs 420px for the conversation plus 360px for the preview.
      Narrow workbench panes use the same contained overlay as a phone. */
   @container thread-preview-layout (min-width: 780px) {
-    /* A replacement owns the slot while the outgoing surface fades over it. */
-    .thread-preview-layout:has(> .file-preview-pane:not([data-closing])) > .file-preview-pane[data-closing] {
+    /* Release the slot immediately; the inert outgoing surface fades over it. */
+    .thread-preview-layout > .file-preview-pane[data-closing] {
       position: absolute;
       width: var(--file-preview-width);
       z-index: 30;
@@ -133,6 +133,25 @@
     /* Extend only bottom-edge panes; the grid still sizes splits above the shared footer. */
     margin-bottom: calc(-1 * var(--pane-composer-overlap, 0px));
     transform-origin: top left;
+  }
+
+  .workbench-pane[data-dragging="true"] {
+    z-index: 10;
+    box-shadow:
+      0 0 0 1px hsl(var(--foreground) / 0.15),
+      0 12px 28px -10px rgb(15 23 42 / 0.18);
+  }
+
+  .dark .workbench-pane[data-dragging="true"] {
+    box-shadow:
+      0 0 0 1px rgb(255 255 255 / 0.16),
+      0 14px 32px -10px rgb(0 0 0 / 0.52);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .workbench-pane[data-dragging="true"] {
+      scale: 0.992;
+    }
   }
 }
 

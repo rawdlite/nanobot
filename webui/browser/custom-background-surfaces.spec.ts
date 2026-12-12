@@ -1,6 +1,9 @@
 import { expect, test } from "@playwright/test";
 import { canonicalThreadPayload } from "../src/tests/thread-test-payload";
 
+// This visual fixture supplies its own API; the installed service worker must not bypass it.
+test.use({ serviceWorkers: "block" });
+
 const ONE_PIXEL_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8bQAAAAASUVORK5CYII=",
   "base64",
@@ -76,15 +79,23 @@ test("custom background clears the top bar, reveals overview, and frosts the ove
   expect(await overview.evaluate((element) => getComputedStyle(element).maskImage)).not.toBe("none");
 
   await overview.evaluate((element) => element.scrollTo(0, 120));
-  await expect(missionHeader).toHaveAttribute("data-scrolled", "true");
+  await expect(missionHeader).toHaveAttribute("data-scrolled", "");
   expect(await missionHeader.evaluate((element) => getComputedStyle(element).backgroundColor)).toMatch(/^rgba\(/);
   expect(await missionHeader.evaluate((element) => getComputedStyle(element).backdropFilter)).toContain("blur(");
+  await overview.evaluate((element) => element.scrollTo(0, 0));
+  await expect(missionHeader).toHaveCSS("backdrop-filter", "none");
 
   // Switch to chat and verify the desktop message viewport gets a top edge mask fade and the pinned panel is frosted.
   await page.getByRole("button", { name: /^Background surface topic 1\b/ }).click();
   const threadViewport = page.locator(".thread-message-viewport");
   await expect(threadViewport).toBeVisible();
+  await expect(threadViewport.getByText("Checking top bar and overview.")).toBeVisible();
   await expect(topBar).toHaveCSS("background-image", "none");
+  const viewportBox = (await threadViewport.boundingBox())!;
+  await page.mouse.move(viewportBox.x + viewportBox.width / 2, viewportBox.y + viewportBox.height / 2);
+  await page.mouse.wheel(0, -240);
+  await expect(page.locator('.thread-history-status[data-state="exhausted"]')).toBeVisible();
+  await expect(page.locator('.thread-history-status[data-state="exhausted"]')).toHaveCSS("background-image", "none");
   expect(await threadViewport.evaluate((element) => getComputedStyle(element).getPropertyValue("--thread-top-fade-height").trim())).toBe("18px");
 
   const activePanel = page.locator(".floating-panel-surface");
@@ -93,7 +104,8 @@ test("custom background clears the top bar, reveals overview, and frosts the ove
   expect(await activePanel.evaluate((element) => getComputedStyle(element).backdropFilter)).toContain("blur(");
 
   // Settings view also keeps the top bar transparent and masks the scrollport edge.
-  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByTestId("topbar-global-menu").click();
+  await page.getByRole("menuitem", { name: /^Settings/ }).click();
   const settingsScrollport = page.locator("[data-settings-scrollport]");
   await expect(settingsScrollport).toBeVisible();
   await expect(topBar).toHaveCSS("background-image", "none");

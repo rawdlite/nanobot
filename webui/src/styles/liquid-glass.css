@@ -93,7 +93,6 @@ html[data-custom-background].dark {
     --lg-gain: var(--liquid-glass-capsule-gain);
     --lg-saturate: var(--liquid-glass-capsule-saturate);
     --lg-rim-shine: var(--liquid-glass-capsule-shine);
-    --lg-rim-lit: along;
     --lg-edge: var(--liquid-glass-edge);
     --lg-finish: brightness(var(--lg-gain)) saturate(var(--lg-saturate));
     background-color: var(--liquid-glass-capsule-bg);
@@ -126,7 +125,6 @@ html[data-custom-background].dark {
     --lg-gain: var(--liquid-glass-gain);
     --lg-saturate: var(--liquid-glass-saturate);
     --lg-rim-shine: var(--liquid-glass-rim-shine);
-    --lg-rim-lit: diagonal;
     --lg-edge: var(--liquid-glass-edge);
     --lg-finish: brightness(var(--lg-gain)) saturate(var(--lg-saturate));
     background-color: var(--liquid-glass-panel-bg);
@@ -155,7 +153,6 @@ html[data-custom-background].dark {
     --lg-gain: var(--liquid-glass-gain);
     --lg-saturate: var(--liquid-glass-saturate);
     --lg-rim-shine: var(--liquid-glass-rim-shine);
-    --lg-rim-lit: diagonal;
     --lg-edge: var(--liquid-glass-edge);
     --lg-finish: brightness(var(--lg-gain)) saturate(var(--lg-saturate));
     background-color: var(--liquid-glass-surface-bg);
@@ -223,9 +220,11 @@ html[data-custom-background].dark {
       var(--liquid-glass-panel-shadow);
   }
 
-  /* Transparent wrappers (e.g. GoalIsland morphing panel, expanded ContextGraph) must not gain glass paint. */
-  .liquid-glass-panel.bg-transparent,
-  .liquid-glass-modal.bg-transparent {
+  /* Transparent wrappers (e.g. GoalIsland morphing panel, expanded ContextGraph) must not gain glass paint.
+   * Match the class via attribute selector so Tailwind v3 does not generate responsive ancestor variants
+   * like `.sm\:bg-transparent .liquid-glass-modal` that strip blur from nested modals. */
+  .liquid-glass-panel[class~="bg-transparent"],
+  .liquid-glass-modal[class~="bg-transparent"] {
     background-image: none;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -246,8 +245,8 @@ html[data-custom-background].dark {
     backdrop-filter: none;
   }
 
-  .liquid-glass-panel.bg-transparent,
-  .liquid-glass-modal.bg-transparent {
+  .liquid-glass-panel[class~="bg-transparent"],
+  .liquid-glass-modal[class~="bg-transparent"] {
     background-color: transparent;
   }
 

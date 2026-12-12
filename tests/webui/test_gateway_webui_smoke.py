@@ -219,6 +219,122 @@ def _write_smoke_config(path: Path, *, workspace: Path, ws_port: int, gateway_po
     path.write_text(json.dumps(config), encoding="utf-8")
 
 
+def test_two_home_webuis_open_and_stop_independently(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from nanobot.gateway.runtime import GatewayRuntime
+    from nanobot.update_profiles import inspect_profiles
+
+    # Both children publish receipts to this installation inventory, not the user's.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    def cli(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "nanobot", "--home", str(home), *args],
+            cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, encoding="utf-8", timeout=60,
+            env={**os.environ, "NO_COLOR": "1",
+                 "NANOBOT_SKIP_WEBUI_BUILD": "1", "PYTHONIOENCODING": "utf-8"},
+        )
+
+    async def stop_from_webui(page: str) -> None:
+        boot = _get_bootstrap(page + "/webui/bootstrap")
+        assert "webui.gateway-stop.v1" in boot["terminal"]["webui"]["capabilities"]
+        async with websockets.connect(f'{boot["ws_url"]}?token={boot["token"]}&client_id=stop-smoke') as ws:
+            await _recv_until(ws, "ready")
+            await ws.send(json.dumps({"type": "webui_request", "request_id": "stop",
+                                      "action": "gateway.stop", "payload": {}}))
+            ack = await _recv_until(ws, "webui_response")
+            assert ack["ok"] and ack["result"]["status"] == "stopping", ack
+            await asyncio.wait_for(ws.wait_closed(), timeout=30)
+
+    homes = [tmp_path / "one", tmp_path / "two"]
+    launch = ["webui", "--yes", "--detach", "--no-open", "--no-dock"]
+    with socket.create_server(("127.0.0.1", 0)) as health, socket.create_server(("127.0.0.1", 0)) as webui:
+        ports = {"gateway_port": health.getsockname()[1], "ws_port": webui.getsockname()[1]}
+        for home in homes:
+            home.mkdir()
+        custom = tmp_path / "settings.json"
+        workspace = tmp_path / "worktree"
+        _write_smoke_config(homes[0] / "config.json", workspace=homes[0] / "workspace", **ports)
+        _write_smoke_config(custom, workspace=tmp_path / "config-default", **ports)
+        original_config = custom.read_bytes()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(cli, homes[0], *launch)
+                second = pool.submit(cli, homes[1], *launch, "--config", str(custom), "--workspace", str(workspace))
+                opened = [first.result(), second.result()]
+            for result in opened:
+                assert result.returncode == 0, result.stdout + result.stderr
+            pages = [re.search(r"Page: (http://\S+)", result.stdout)[1] for result in opened]
+            receipts = {Path(p.receipt.home): p.receipt for p in inspect_profiles(sys.prefix)}
+            assert set(receipts) == set(homes)
+            actual_ports = set()
+            for home, page in zip(homes, pages, strict=True):
+                receipt = receipts[home]
+                status = GatewayRuntime(paths=receipt.runtime_paths).status()
+                url = httpx.URL(page)
+                assert url.host == "127.0.0.1"
+                assert status.ready and status.port == receipt.port and status.webui_port == url.port
+                actual_ports.update((receipt.port, url.port))
+                bootstrap = _get_bootstrap(page + "/webui/bootstrap")
+                assert httpx.URL(bootstrap["ws_url"]).port == url.port
+            assert len(actual_ports) == 4 and actual_ports.isdisjoint(ports.values())
+            reopened = cli(homes[1], *launch)
+            assert reopened.returncode == 0 and pages[1] in reopened.stdout
+            refused = cli(homes[1], *launch, "--port", str(ports["ws_port"]))
+            assert refused.returncode == 2 and "bootstrapSecret" not in refused.stdout
+            assert cli(homes[1], *launch, "--workspace", str(tmp_path / "other")).returncode == 2
+            assert not (homes[1] / "config.json").exists()
+            second_runtime = GatewayRuntime(paths=receipts[homes[1]].runtime_paths)
+            asyncio.run(stop_from_webui(pages[1]))
+            deadline = time.monotonic() + 30
+            while second_runtime.status().running and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert not second_runtime.status().running
+            assert GatewayRuntime(paths=receipts[homes[0]].runtime_paths).status().ready
+            # A failed launch with different selectors must not replace the last working ones.
+            rejected = cli(homes[1], "gateway", "--foreground", "--port", str(ports["gateway_port"]),
+                           "--config", str(homes[0] / "config.json"))
+            assert rejected.returncode == 1 and "bind failed" in rejected.stdout
+            # A busy pinned --port must fail without mutating the external shared config.
+            busy_pin = cli(homes[1], *launch, "--port", str(ports["ws_port"]))
+            assert busy_pin.returncode == 1 and custom.read_bytes() == original_config
+            inspected = cli(homes[1], "status")
+            assert inspected.returncode == 0 and str(custom) in inspected.stdout and str(workspace) in inspected.stdout
+            # A cold launch from the home alone must still use both overrides.
+            marker = workspace / "AGENTS.md"
+            marker.unlink()
+            cold = cli(homes[1], *launch)
+            assert cold.returncode == 0, cold.stderr
+            status = second_runtime.status()
+            assert status.ready and (status.config_path, status.workspace) == (str(custom), str(workspace))
+            assert marker.is_file()
+            cold_page = re.search(r"Page: (http://\S+)", cold.stdout)[1]
+            assert httpx.URL(cold_page).port == status.webui_port
+            assert _get_bootstrap(cold_page + "/webui/bootstrap")["model_name"] == "custom/smoke-model"
+            assert custom.read_bytes() == original_config
+            assert not (homes[1] / "config.json").exists()
+            # A pinned --port on a home must bind that port without rewriting the external config.
+            assert cli(homes[1], "gateway", "stop").returncode == 0
+            with socket.socket() as free:
+                free.bind(("127.0.0.1", 0))
+                pinned_port = free.getsockname()[1]
+            pinned = cli(homes[1], *launch, "--port", str(pinned_port))
+            assert pinned.returncode == 0, pinned.stdout + pinned.stderr
+            status = second_runtime.status()
+            assert status.ready and status.webui_port == pinned_port
+            assert custom.read_bytes() == original_config
+            assert _get_bootstrap(pages[0] + "/webui/bootstrap")["model_name"] == "custom/smoke-model"
+            for foreign in (health, webui):
+                foreign.setblocking(False)
+                with pytest.raises(BlockingIOError):
+                    foreign.accept()  # Not even a readiness probe reached either configured listener.
+        finally:
+            for home in homes:
+                cli(home, "gateway", "stop")
+
+
 def _start_gateway(config_path: Path, log_path: Path) -> subprocess.Popen[bytes]:
     log_file = log_path.open("wb")
     try:
@@ -571,7 +687,6 @@ def test_gateway_restart_restores_a_completed_answer_without_replaying_model(
     try:
         bootstrap = _wait_for_bootstrap(base_url, second, second_log)
         deadline = time.monotonic() + 20
-        restored = None
         while time.monotonic() < deadline:
             restored = SessionManager(
                 workspace,
@@ -587,7 +702,6 @@ def test_gateway_restart_restores_a_completed_answer_without_replaying_model(
             logs = second_log.read_text(encoding="utf-8", errors="replace")
             raise AssertionError(f"answer was not recovered after restart\n{logs}")
 
-        assert restored is not None
         assert PENDING_USER_TURN_KEY not in restored.metadata
         assert RUNTIME_CHECKPOINT_KEY not in restored.metadata
         assert restored.metadata["webui_recovery"]["reason"] == "answer_restored"
@@ -774,7 +888,7 @@ with Path(config).with_name('gateway-stacks.log').open('w') as stacks:
                 await ws.send(json.dumps({"type": "message", "chat_id": chat_id,
                                           "content": "/stop", "webui": True, "turn_id": "stop-e2e"}))
                 end = await receive_until(lambda event: event.get("event") == "turn_end")
-                assert end.get("outcome") == "cancelled"
+                assert end["outcome"] == "cancelled" and end["turn_id"] == "goal-e2e"
                 assert end["goal_state"]["status"] == "active"
                 await receive_until(lambda event: event.get("event") == "goal_status" and event.get("status") == "idle")
                 assert len(requests) == 16
@@ -791,6 +905,15 @@ with Path(config).with_name('gateway-stacks.log').open('w') as stacks:
                 assert followup.get("turn_id") == "follow-up"
                 assert len(requests) == 17
                 assert not any(event.get("event") == "message" and event.get("turn_id") == "stop-e2e" for event in events)
+                # A reloaded client needs only turn_end, not model telemetry or a stop receipt.
+                history_url = f"http://127.0.0.1:{ws_port}/api/sessions/{quote('websocket:' + chat_id, safe='')}/webui-thread"
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    history = await client.get(history_url, headers={"Authorization": f"Bearer {bootstrap['api_token']}"})
+                    history.raise_for_status()
+                replay = history.json()["events"]
+                assert not any(event.get("turn_id") == "stop-e2e" for event in replay)
+                assert [(event["turn_id"], event.get("outcome", "completed")) for event in replay
+                        if event["event"] == "turn_end"] == [("goal-e2e", "cancelled"), ("follow-up", "completed")]
             else:
                 await asyncio.wait_for(closing_request.wait(), 20)
                 waiting = await receive_until(lambda event: (

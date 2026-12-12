@@ -1,11 +1,15 @@
 export {
+  decodeSettingsPayload,
   fetchAvailableSkills,
+  fetchChannelFeatures,
   fetchHistory,
   fetchMentionCandidates,
+  fetchProviderModels,
   fetchRuntimeControls,
   fetchSessionContext,
   fetchSessionUsage,
   fetchSessions,
+  fetchSettingsSnapshot,
   fetchSlashCommands,
 } from "./api"
 export {
@@ -16,8 +20,12 @@ export {
   sanitizeConnectionFailure,
 } from "./connection"
 export { NanobotClient } from "./nanobot-client"
+export { editSourceId } from "./validation"
 export type {
   ApiReauthenticator,
+  ChannelFeatureInfo,
+  ChannelValidationResult,
+  CodexFastMode,
   ConnectionStatus,
   ConnectionStatusInfo,
   ContextCompaction,
@@ -29,12 +37,22 @@ export type {
   MediaAttachment,
   MentionCandidate,
   MessageOptions,
+  ModelAPIConfig,
+  ModelProbeResult,
+  OAuthAccessStatus,
+  OAuthAuthorizationFlow,
   OutboundMedia,
+  ProviderConnectionTestResult,
+  ProviderModelItem,
+  ProviderModelsResult,
   RecoveryState,
   RetryStatus,
   SessionContextSnapshot,
   SessionSummary,
   SessionUsageSnapshot,
+  SettingsModelPreset,
+  SettingsPayloadSnapshot,
+  SettingsProvider,
   SkillCandidate,
   SlashCommand,
   SlashCommandLifecycle,

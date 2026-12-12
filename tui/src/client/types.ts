@@ -23,7 +23,6 @@ export interface ConnectionStatusInfo {
   endpoint: string
   attempt: number
   elapsedMs: number
-  retryInMs?: number
   health?: GatewayHealthStatus
 }
 
@@ -85,6 +84,19 @@ export interface RuntimeControls {
   canUseFullAccess: boolean
 }
 
+export type UserEditInput = {
+  text: string
+  turn_id?: string
+  input_id?: string
+  projection_id?: string
+  media_urls?: readonly unknown[]
+  cli_apps?: readonly unknown[]
+  mcp_presets?: readonly unknown[]
+  session_mentions?: readonly unknown[]
+  provenance?: { session_message?: unknown }
+  source?: unknown
+}
+
 export type InboundEvent =
   | { event: "ready"; chat_id: string; client_id: string }
   | {
@@ -102,16 +114,16 @@ export type InboundEvent =
       active_turn_id?: string
       started_at?: number
     }
-  | {
+  | { event: "history_invalidated"; chat_id: string }
+  | (Omit<UserEditInput, "media_urls"> & {
       event: "user_message"
       chat_id: string
-      text: string
-      turn_id?: string
       active_turn_id?: string
       starts_turn: boolean
       started_at?: number
       media_urls?: MediaAttachment[]
-    }
+      editSourceId?: string
+    })
   | {
       event: "message"
       chat_id: string
@@ -235,6 +247,7 @@ export interface HistoryMessage {
   content: string
   renderAs?: "text"
   turnId?: string
+  editSourceId?: string
   media?: MediaAttachment[]
   toolEvents?: ToolProgressEvent[]
   fileEdits?: FileEditEvent[]
@@ -246,7 +259,6 @@ export interface HistorySnapshot {
   messages: HistoryMessage[]
   hasMoreBefore: boolean
   beforeCursor: string | null
-  userMessageOffset: number
 }
 
 export interface TokenUsage {
@@ -272,14 +284,10 @@ export interface SessionUsageSnapshot {
 }
 
 export interface SessionContextSnapshot {
-  totalMessages: number
   archivedMessages: number
   replayMessages: number
-  estimatedReplayTokens: number
-  estimatedSummaryTokens: number
   estimatedSessionTokens: number
   archivedSummary: string | null
-  archivedSummaryAt: string | null
   lastUsage: TokenUsage | null
 }
 
@@ -302,7 +310,6 @@ export interface MentionCandidate {
 export interface SkillCandidate {
   name: string
   description: string
-  source: string
 }
 
 export interface MessageOptions {
@@ -335,7 +342,6 @@ export interface SessionSummary {
   handle?: { id: string; name: string }
   title: string
   preview: string
-  createdAt: string | null
   updatedAt: string | null
   runStartedAt: number | null
   modelPreset: string | null
@@ -343,4 +349,203 @@ export interface SessionSummary {
   workspaceScope?: WorkspaceScopePayload | null
   pinned: boolean
   archived: boolean
+}
+
+export interface ModelAPIConfig {
+  supported_apis: string[]
+  preferred_api: string
+}
+
+export type CodexFastMode = boolean | "ultrafast"
+
+export interface SettingsProvider {
+  name: string
+  label: string
+  isCustom: boolean
+  configured: boolean
+  authType: "oauth" | "api_key"
+  isLocal: boolean
+  apiKeyRequired: boolean
+  apiBaseRequired: boolean
+  apiKeyHint: string | null
+  apiBase: string | null
+  defaultApiBase: string | null
+  modelSelectable: boolean
+  modelCatalog: string
+  requestApis: string[]
+  adapterRequestApis: string[]
+  api: ModelAPIConfig | null
+  providerApiConfigurable: boolean
+  modelApiConfigurable: boolean
+  codexFastModeSupported: boolean
+  codexUltrafastModels: string[]
+  advancedFields: string[]
+  extraHeaders: Record<string, unknown> | null
+  extraBody: Record<string, unknown> | null
+  extraQuery: Record<string, unknown> | null
+  thinkingStyle: string | null
+  region: string | null
+  profile: string | null
+  useProxy: boolean
+  oauthAccount: string | null
+  oauthExpiresAt: number | null
+  oauthLoginSupported: boolean
+}
+
+export interface SettingsModelPreset {
+  name: string
+  model: string
+  provider: string
+  resolvedProvider: string
+  active: boolean
+  isDefault: boolean
+  maxTokens: number
+  contextWindowTokens: number
+  temperature: number
+  supportsImages: boolean
+  reasoningEffort: string | null
+  reasoningEffortValues: string[]
+  codexFastMode: CodexFastMode | null
+  codexUltrafastSupported: boolean
+  api: ModelAPIConfig | null
+  extraHeaders: Record<string, unknown> | null
+  extraBody: Record<string, unknown> | null
+  extraQuery: Record<string, unknown> | null
+}
+
+export interface SettingsPayloadSnapshot {
+  agent: {
+    model: string
+    provider: string
+    resolvedProvider: string
+    modelPreset: string
+    maxTokens: number
+    contextWindowTokens: number
+    temperature: number
+  }
+  providers: SettingsProvider[]
+  modelPresets: SettingsModelPreset[]
+  modelCallOrder: string[]
+  modelCallOrderEditable: boolean
+  modelConfigurationMigratable: boolean
+  modelRequestOverridesSupported: boolean
+  requiresRestart: boolean
+  webSearch: {
+    provider: string
+    apiKeyHint: string | null
+    baseUrl: string | null
+    providers: Array<{
+      name: string
+      label: string
+      credential: "none" | "api_key" | "optional_api_key" | "base_url"
+      requiresApiKey: boolean
+    }>
+  }
+  web: {
+    enable: boolean
+    useJinaReader: boolean
+  }
+  imageGeneration: {
+    enabled: boolean
+    provider: string
+    providerConfigured: boolean
+    model: string
+    defaultAspectRatio: string
+    providers: Array<{
+      name: string
+      label: string
+      configured: boolean
+      models: string[]
+      defaultModel: string | null
+    }>
+  }
+  transcription: {
+    enabled: boolean
+    provider: string
+    providerConfigured: boolean
+    providers: Array<{ name: string; label: string; configured: boolean }>
+  }
+  runtimeConfig: Record<string, unknown>
+  advanced: {
+    restrictToWorkspace: boolean
+    webuiDefaultAccessMode: "restricted" | "full"
+    execSandbox: string | null
+  }
+}
+
+export interface ProviderModelItem {
+  id: string
+  label: string | null
+  description: string | null
+  ownedBy: string | null
+  contextWindow: number | null
+  maxOutputTokens: number | null
+  inputModalities: string[] | null
+  reasoningEfforts: string[]
+  defaultReasoningEffort: string | null
+}
+
+export interface ProviderModelsResult {
+  status: string
+  source: string | null
+  errorKind: string | null
+  models: ProviderModelItem[]
+  message: string | null
+}
+
+export interface ProviderConnectionTestResult {
+  ok: boolean
+  modelCount: number
+  message: string | null
+}
+
+export interface OAuthAuthorizationFlow {
+  provider: string
+  flowId: string
+  authorizationUrl: string
+  completionInput: "callback_url" | "device_code" | "authorization_code"
+  userCode: string | null
+}
+
+export type OAuthAccessStatus = "checking" | "available" | "signin_required" | "unreachable" | "error"
+
+export interface ModelProbeResult {
+  status: "ok" | "error"
+  message: string
+  elapsedSeconds: number | null
+}
+
+export interface ChannelSetupField {
+  key: string
+  field: string
+  kind: string
+  choices: string[]
+  required: boolean
+  defaultValue: string | null
+}
+
+export interface ChannelFeatureInfo {
+  name: string
+  displayName: string
+  enabled: boolean
+  running: boolean
+  runtimeError: string | null
+  configured: boolean
+  installed: boolean
+  installSupported: boolean
+  restartPending: boolean
+  settingsVisible: boolean
+  alwaysEnabled: boolean
+  dependencies: string[]
+  configValues: Record<string, string>
+  configuredFields: string[]
+  setupFields: ChannelSetupField[]
+  verifiesConnection: boolean
+  officialUrl: string | null
+}
+
+export interface ChannelValidationResult {
+  ok: boolean
+  message: string
+  fieldErrors: Record<string, string>
 }

@@ -1,5 +1,7 @@
 import type { ModelOptionsControlProps } from "@/components/thread/ModelOptionsControl";
 import { LoadingRing } from "@/components/ui/loading-ring";
+import { AnimatedPresencePanel, BlurMorph, RollingNumber, useMotionAllowed } from "@/components/ui/motion-primitives";
+import { AnimatePresence, motion } from "motion/react";
 import { pastedFilePath, PastedPathRange, type LocalAttachment } from "../../../../packages/client-events/attachments";
 import {
   AttachIcon,
@@ -49,6 +51,7 @@ import { commandLabel } from "../../../../packages/client-events/command-result"
 
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
+import { useToastAttempt } from "@/hooks/useToastAttempt";
 import { AttachmentCard, AttachmentTypeFace, attachmentCardActionClassName } from "@/components/AttachmentCard";
 import { ComposerActionIcon, type ComposerActionState } from "@/components/thread/ComposerActionIcon";
 import {
@@ -95,6 +98,7 @@ import { useComposerMentionInput, type ComposerInputEdit } from "@/hooks/useComp
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import type { SendAttachment, SendOptions } from "@/hooks/useNanobotStream";
 import { useComposerVoiceInput } from "@/hooks/useComposerVoiceInput";
+import { type VoiceRecording, useVoiceRecordingMeter } from "@/hooks/useVoiceRecorder";
 import type {
   CliAppInfo,
   ChatSummary,
@@ -114,12 +118,12 @@ import type {
 import { requestSkillsRefresh } from "@/lib/skill-events";
 import {
   isRegisteredSlashCommand,
+  isNamedLocalTriggerCommand,
   isSideChannelLifecycle,
   matchingSlashCommand,
   slashCommandLifecycle,
 } from "@/lib/slash-command";
 import {
-  clearDraggedSession,
   hasDraggedSession,
   readDraggedSession,
 } from "@/lib/session-drag";
@@ -157,6 +161,7 @@ interface ThreadComposerProps {
   onNavigationFocus?: () => void;
   placeholder?: string;
   inputAriaLabel?: string;
+  targetPaneControl?: ReactNode;
   expandable?: boolean;
   compactWhenIdle?: boolean;
   isStreaming?: boolean;
@@ -187,6 +192,8 @@ interface ThreadComposerProps {
   skills?: SkillSummary[];
   onStop?: () => void;
   stopPending?: boolean;
+  stopHint?: string;
+  userShellEnabled?: boolean;
   surfaceRef?: Ref<HTMLDivElement>;
   onTranscribeAudio?: (dataUrl: string, options?: { durationMs?: number }) => Promise<string>;
   onInspectAttachment?: (path: string) => Promise<LocalAttachment>;
@@ -196,6 +203,8 @@ interface ThreadComposerProps {
   workspaceControlsHidden?: boolean;
   workspacePickerLayoutAnchor?: HTMLElement | null;
   hostOnline?: boolean;
+  connectionOffline?: boolean;
+  blockSendWhileOffline?: boolean;
   workspaceDefaultScope?: WorkspaceScopePayload | null;
   workspaceControls?: WorkspacesPayload["controls"] | null;
   workspaceScopeDisabled?: boolean;
@@ -223,42 +232,38 @@ const SLASH_PALETTE_MAX_HEIGHT_PX = 288;
 const SLASH_PALETTE_MIN_HEIGHT_PX = 144;
 const SLASH_RECENTS_STORAGE_KEY = "nanobot.webui.slashCommandRecents";
 const SLASH_RECENTS_LIMIT = 5;
-const SESSION_MENTIONS_LIMIT = 8;
+const COMPACT_CONTROLS_WIDTH_PX = 512;
+const NARROW_USAGE_META_WIDTH_PX = 360;
 
 function VoiceRecordingMeter({
-  ariaLabel,
-  className,
-  elapsedLabel,
   isHero,
-  levels,
+  recording,
 }: {
-  ariaLabel: string;
-  className?: string;
-  elapsedLabel: string;
   isHero: boolean;
-  levels: number[];
+  recording: VoiceRecording;
 }) {
+  const { t } = useTranslation();
+  const { levels, elapsedLabel } = useVoiceRecordingMeter(recording);
   return (
     <div
       className={cn(
-        "flex min-w-0 items-center gap-2 text-neutral-700 dark:text-white",
+        "mx-1 flex min-w-0 flex-1 items-center gap-2 text-neutral-700 dark:text-white",
         isHero ? "h-8" : "h-9",
-        className,
       )}
       aria-live="polite"
-      aria-label={ariaLabel}
+      aria-label={t("thread.composer.voice.recordingStatus", { time: elapsedLabel, defaultValue: `Recording ${elapsedLabel}` })}
     >
       <span className="flex h-5 min-w-0 flex-1 items-center justify-between overflow-hidden" aria-hidden>
         {levels.map((height, index) => (
           <span
             key={index}
-            className="w-[2px] rounded-full bg-current opacity-85 transition-[height] duration-75 ease-linear motion-reduce:transition-none"
+            className="w-[2px] rounded-full bg-current opacity-85 transition-[height] duration-100 ease-out motion-reduce:transition-none"
             style={{ height }}
           />
         ))}
       </span>
       <span className="min-w-[2.1rem] text-right text-[12px] font-medium tabular-nums text-muted-foreground">
-        {elapsedLabel}
+        <RollingNumber value={elapsedLabel} />
       </span>
     </div>
   );
@@ -443,6 +448,7 @@ export function ThreadComposer({
   onNavigationFocus,
   placeholder,
   inputAriaLabel,
+  targetPaneControl,
   expandable = true,
   compactWhenIdle = false,
   isStreaming = false,
@@ -473,6 +479,8 @@ export function ThreadComposer({
   skills = [],
   onStop,
   stopPending = false,
+  stopHint,
+  userShellEnabled = true,
   surfaceRef,
   onTranscribeAudio,
   onInspectAttachment,
@@ -481,6 +489,8 @@ export function ThreadComposer({
   workspaceControlsHidden = false,
   workspacePickerLayoutAnchor,
   hostOnline,
+  connectionOffline = false,
+  blockSendWhileOffline = false,
   workspaceDefaultScope = null,
   workspaceControls = null,
   workspaceScopeDisabled = false,
@@ -527,10 +537,6 @@ export function ThreadComposer({
     start: number;
     end: number;
   } | null>(null);
-  const showToast = useToast();
-  const reportError = useCallback((message: string) => {
-    showToast?.({ message, tone: "error", dedupeKey: message });
-  }, [showToast]);
   const [sendPending, setSendPending] = useState(false);
   const [modelSwitchPending, setModelSwitchPending] = useState(false);
   const [pathInspection, setPathInspection] = useState<{
@@ -549,6 +555,13 @@ export function ThreadComposer({
   const focusTextarea = useCallback(() => {
     requestAnimationFrame(() => textareaRef.current?.focus());
   }, []);
+  const showToast = useToast();
+  const beginError = useToastAttempt(`${draftKey}:${scopeIdentity}`);
+  const beginPresetError = useToastAttempt(onInspectImagePreset);
+  const reportError = useCallback((message: string) => {
+    beginError().show?.({ message, tone: "error", dedupeKey: message,
+      action: { label: t("message.editMessage"), run: focusTextarea } });
+  }, [beginError, focusTextarea, t]);
   const maxAttachments = ingressLimits?.attachments.max_count
     ?? MAX_ATTACHMENTS_PER_MESSAGE;
   const maxFileBytes = ingressLimits?.attachments.max_file_bytes ?? MAX_ATTACHMENT_BYTES;
@@ -564,7 +577,7 @@ export function ThreadComposer({
         : reason === "empty_file"
           ? "Empty files cannot be attached"
           : reason === "total_too_large"
-            ? "Attachments are too large together — remove some or use smaller files"
+            ? "The attachments exceed the total size limit. Remove some or use smaller files."
             : "Unsupported file type";
       return t(key, { max: maxAttachments, defaultValue: fallback });
     },
@@ -602,15 +615,13 @@ export function ThreadComposer({
     if (total > (ingressLimits?.attachments.max_total_bytes ?? MAX_TOTAL_ATTACHMENT_BYTES)) {
       return formatRejection("total_too_large");
     }
-    if ((prompt.sessionMentions?.length ?? 0) > SESSION_MENTIONS_LIMIT) {
-      return t("thread.composer.queued.tooManyMentions", { max: SESSION_MENTIONS_LIMIT });
-    }
     return null;
-  }, [formatRejection, formatUploadTooLarge, ingressLimits, maxAttachments, maxFileBytes, maxTextBytes, t, textTooLargeMessage]);
+  }, [formatRejection, formatUploadTooLarge, ingressLimits, maxAttachments, maxFileBytes, maxTextBytes, textTooLargeMessage]);
 
   const validatePrompt = useCallback((prompt: QueuedPromptContent): boolean => {
     if (imageInputBlocked && prompt.images?.some(({ kind }) => kind === "image")) {
-      showToast?.({
+      beginPresetError().show?.({
+        dedupeKey: "composer-image-preset",
         message: t("errors.modelRequestFailed.imageInputTitle"),
         tone: "error",
         action: onInspectImagePreset
@@ -622,7 +633,7 @@ export function ThreadComposer({
     const error = queuedPromptError(prompt);
     if (error) reportError(error);
     return error === null;
-  }, [imageInputBlocked, onInspectImagePreset, queuedPromptError, reportError, showToast, t]);
+  }, [imageInputBlocked, onInspectImagePreset, queuedPromptError, reportError, beginPresetError, t]);
 
   const {
     snapshot: queueSnapshot,
@@ -661,14 +672,16 @@ export function ThreadComposer({
   const mentionOverlayRef = useRef<HTMLDivElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const [compactControls, setCompactControls] = useState(false);
+  const [narrowUsageControls, setNarrowUsageControls] = useState(false);
+  const nativeDraftSizing = globalThis.CSS?.supports?.("field-sizing", "content") ?? false;
 
   const measureDraft = useCallback(() => {
     const input = textareaRef.current;
     if (!input) return;
-    autosizeTextarea(input);
+    if (!nativeDraftSizing) autosizeTextarea(input);
     if (expandable) setDraftOverflows(input.scrollHeight > input.clientHeight);
     if (mentionOverlayRef.current) mentionOverlayRef.current.scrollTop = input.scrollTop;
-  }, [expandable]);
+  }, [expandable, nativeDraftSizing]);
 
   useLayoutEffect(() => {
     const form = formRef.current;
@@ -676,11 +689,12 @@ export function ThreadComposer({
     if (!form || !input) return;
     let previousWidth = 0;
     const update = () => {
-      const width = form.getBoundingClientRect().width;
+      const width = form.clientWidth || form.getBoundingClientRect().width;
       if (width <= 0) return;
       if (width !== previousWidth) {
         previousWidth = width;
-        setCompactControls(width <= 512);
+        setCompactControls(width <= COMPACT_CONTROLS_WIDTH_PX);
+        setNarrowUsageControls(width <= NARROW_USAGE_META_WIDTH_PX);
         measureDraft();
       } else if (expandable) {
         setDraftOverflows(input.scrollHeight > input.clientHeight);
@@ -737,6 +751,7 @@ export function ThreadComposer({
     };
   }, [placeholder, resolvedPlaceholder, compactControls, readingTextSize, customReadingTextSize]);
 
+  const motionAllowed = useMotionAllowed();
   const { images, enqueue, addLocal, remove, clear, restoreReadyImages, encoding: encodingFiles, full } =
     useAttachedImages({ ingressLimits });
   const encoding = encodingFiles || pathInspection !== null;
@@ -810,17 +825,41 @@ export function ThreadComposer({
   );
   const hasErrors = images.some((img) => img.status === "error");
 
-  const isUserShell = value.trimStart().startsWith("!");
+  const isUserShell = userShellEnabled && value.trimStart().startsWith("!");
   const requiresModelSetup = modelNeedsSetup && !isUserShell;
+  const offlineBlocked = blockSendWhileOffline && connectionOffline && !isUserShell;
   const hasComposerContent = value.trim().length > 0 || readyImages.length > 0;
   const canSend =
     !sendDisabled
     && !requiresModelSetup
+    && !offlineBlocked
     && !encoding
     && !hasErrors
     && hasComposerContent;
-  const missingModelForDraft = requiresModelSetup && hasComposerContent;
-  useEffect(() => setModelSetupAttempt(0), [draftKey, missingModelForDraft]);
+  useEffect(() => setModelSetupAttempt(0), [draftKey, requiresModelSetup]);
+  const showModelSetupHint = requiresModelSetup && modelSetupAttempt > 0;
+  const beginSetupPrompt = useToastAttempt(
+    requiresModelSetup ? `${draftKey}:${Boolean(onModelBadgeClick)}` : "model-ready",
+  );
+  const beginOfflinePrompt = useToastAttempt(offlineBlocked ? draftKey : "gateway-online");
+  const promptModelSetup = useCallback(() => {
+    setModelSetupAttempt((attempt) => attempt + 1);
+    beginSetupPrompt().show?.({
+      message: t("thread.composer.setupBeforeSending"),
+      tone: "error",
+      dedupeKey: "composer-model-setup",
+      action: onModelBadgeClick
+        ? { label: t("thread.composer.reauthSettings"), run: onModelBadgeClick }
+        : undefined,
+    });
+  }, [beginSetupPrompt, onModelBadgeClick, t]);
+  const promptOfflineSend = useCallback(() => {
+    beginOfflinePrompt().show?.({
+      message: t("thread.composer.offlineBeforeSending"),
+      tone: "error",
+      dedupeKey: "composer-offline-send",
+    });
+  }, [beginOfflinePrompt, t]);
   const canQueueGuidance =
     isStreaming
     && !isUserShell
@@ -1033,12 +1072,19 @@ export function ThreadComposer({
     void onInspectAttachment(path).then((attachment) => {
       if (generation !== pathCheckGeneration.current) return;
       setPathInspection((current) => current?.generation === generation ? { ...current, attachment } : current);
-    }).catch(() => {
+    }).catch((error: unknown) => {
       if (generation !== pathCheckGeneration.current || pathCheckScope.current !== scopeIdentity) return;
       // Attachment recognition is optional; the pasted text is already in the draft.
       setPathInspection(null);
+      if (error && typeof error === "object" && (error as { status?: unknown }).status === 403) {
+        showToast?.({
+          message: t("thread.composer.pasteOutsideWorkspace"),
+          tone: "info",
+          dedupeKey: "composer-paste-outside-workspace",
+        });
+      }
     });
-  }, [draft, interactionDisabled, isUserShell, onAttachmentPaste, onInspectAttachment, rawSelection, replaceMentionInput, scopeIdentity]);
+  }, [draft, interactionDisabled, isUserShell, onAttachmentPaste, onInspectAttachment, rawSelection, replaceMentionInput, scopeIdentity, showToast, t]);
 
   useLayoutEffect(() => {
     if (!pathInspection) return;
@@ -1093,7 +1139,7 @@ export function ThreadComposer({
   useLayoutEffect(() => {
     if (!draftKey || !draftStore || !draftAttachmentsReady) return;
     if (!draftText && images.length === 0 && !quotedContext) {
-      draftStore.delete(draftKey);
+      draftStore.discard(draftKey);
       return;
     }
     draftStore.set(draftKey, {
@@ -1110,9 +1156,7 @@ export function ThreadComposer({
     const bound = activeSessionMentions.find(
       (active) => active.name.toLowerCase() === mention.name.toLowerCase(),
     );
-    return (!bound || bound.session_key === mention.session_key)
-      && (activeSessionMentions.length < SESSION_MENTIONS_LIMIT
-        || activeSessionMentions.some((active) => active.session_key === mention.session_key));
+    return !bound || bound.session_key === mention.session_key;
   }), [activeSessionMentions, availableSessionMentions]);
   const filteredMentionCandidates = useMemo<MentionCandidate[]>(() => {
     if (!cliAppMention) return [];
@@ -1419,7 +1463,6 @@ export function ThreadComposer({
   const handleSessionDrop = useCallback((event: React.DragEvent) => {
     if (!hasDraggedSession(event.dataTransfer)) return false;
     event.preventDefault();
-    clearDraggedSession();
     const preview = sessionDragPreview;
     setSessionDragPreview(null);
     if (interactionDisabled) return true;
@@ -1464,10 +1507,7 @@ export function ThreadComposer({
 
   useEffect(() => {
     if (!sessionDragPreview) return;
-    const clearPreview = () => {
-      clearDraggedSession();
-      setSessionDragPreview(null);
-    };
+    const clearPreview = () => setSessionDragPreview(null);
     document.addEventListener("dragend", clearPreview);
     return () => document.removeEventListener("dragend", clearPreview);
   }, [sessionDragPreview]);
@@ -1520,7 +1560,13 @@ export function ThreadComposer({
   const submit = useCallback(() => {
     if (requiresModelSetup) {
       if (hasComposerContent) {
-        setModelSetupAttempt(attempt => attempt + 1);
+        promptModelSetup();
+      }
+      return;
+    }
+    if (offlineBlocked) {
+      if (hasComposerContent) {
+        promptOfflineSend();
       }
       return;
     }
@@ -1573,15 +1619,17 @@ export function ThreadComposer({
       onQuotedContextChange?.(null);
       return;
     }
-    const isSideChannel = isUserShell || isSideChannelLifecycle(slashLifecycle);
+    const isPlainNamedLocalTrigger = hasPlainTextCommandPayload
+      && isNamedLocalTriggerCommand(content, slashCommands);
+    const isSideChannel = isUserShell || isSideChannelLifecycle(slashLifecycle) || isPlainNamedLocalTrigger;
     const finalizeActiveTurn =
       slashLifecycle === "finalize_active_turn";
-    if (!isUserShell && !slashLifecycle) {
+    if (!isUserShell && !slashLifecycle && !isPlainNamedLocalTrigger) {
       const prompt = collectGuidancePrompt();
       if (!validatePrompt(prompt)) return;
       if (queuedPrompt) {
         sendQueuedPrompt(prompt, options);
-        if (draftKey) draftStore?.delete(draftKey);
+        if (draftKey) draftStore?.discard(draftKey);
         clear();
         clearComposerText(!hasTouchPrimaryPointer);
         onQuotedContextChange?.(null);
@@ -1592,7 +1640,7 @@ export function ThreadComposer({
     const finishSend = () => {
       // A pending send can finish after this composer unmounts and a newer draft is started.
       if (draftKey && draftStore && draftStore.get(draftKey) !== submittedDraft) return;
-      if (draftKey) draftStore?.delete(draftKey);
+      if (draftKey) draftStore?.discard(draftKey);
       if (hasTouchPrimaryPointer) textareaRef.current?.blur();
       if ((!isStreaming && !isUserShell) || finalizeActiveTurn) clearQueuedPrompt();
       // Bubble owns the data URL copy; safe to revoke every staged blob
@@ -1610,6 +1658,7 @@ export function ThreadComposer({
             sideChannel: true,
             ...(isUserShell ? { userShell: true } : {}),
             ...(finalizeActiveTurn ? { finalizeActiveTurn } : {}),
+            ...(isPlainNamedLocalTrigger ? { createLocalTrigger: true } : {}),
           }
         : isStreaming ? { ...options, continueActiveTurn: true } : options,
     );
@@ -1648,6 +1697,9 @@ export function ThreadComposer({
     isStreaming,
     isUserShell,
     maxTextBytes,
+    offlineBlocked,
+    promptModelSetup,
+    promptOfflineSend,
     requiresModelSetup,
     onSend,
     onStop,
@@ -1662,8 +1714,10 @@ export function ThreadComposer({
   ]);
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    // WebKit can clear isComposing before dispatching the IME's confirmation Enter.
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || mentionInput.isComposing) return;
     mentionInput.onKeyDown(e);
-    if (e.defaultPrevented || e.nativeEvent.isComposing || mentionInput.isComposing) return;
+    if (e.defaultPrevented) return;
     if (showAnyPalette) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -1766,36 +1820,29 @@ export function ThreadComposer({
   );
 
   const attachButtonDisabled = interactionDisabled || full;
+  const { recording, state: voiceState } = voiceRecorder;
+  const isRecording = recording !== null;
   const showVoiceButton = Boolean(onTranscribeAudio) && (
-    voiceRecorder.state !== "idle"
+    voiceState !== "idle"
     || (!hasComposerContent && images.length === 0 && !isStreaming && !modelNeedsSetup)
   );
-  const voiceRecordingStatusLabel = t("thread.composer.voice.recordingStatus", {
-    time: voiceRecorder.elapsedLabel,
-    defaultValue: `Recording ${voiceRecorder.elapsedLabel}`,
-  });
   const voiceButtonLabel =
-    voiceRecorder.state === "recording"
+    isRecording
       ? t("thread.composer.voice.stop")
-      : voiceRecorder.state === "transcribing"
+      : voiceState === "transcribing"
         ? t("thread.composer.voice.transcribing")
         : t("thread.composer.tools.voice");
-  const voiceButtonTooltip =
-    voiceRecorder.state === "recording"
-      ? t("thread.composer.voice.stop")
-      : voiceRecorder.state === "transcribing"
-        ? t("thread.composer.voice.transcribing")
-        : t("thread.composer.voice.hint");
+  const voiceButtonTooltip = voiceState === "idle" ? t("thread.composer.voice.hint") : voiceButtonLabel;
   // Touch users need an explicit send action; keep Stop while sending is unavailable.
   const showStopButton = isStreaming && !!onStop && !canSend;
   const actionState: ComposerActionState = showVoiceButton
-    ? voiceRecorder.state === "transcribing" ? "busy" : voiceRecorder.isRecording ? "recording" : "voice"
+    ? voiceState === "transcribing" ? "busy" : isRecording ? "recording" : "voice"
     : showStopButton ? stopPending ? "busy" : "stop" : canSend || !isStreaming ? "send" : "busy";
   const relaxedHeroInput = isHero && images.length === 0 && !isStreaming;
   const compactIdle = compactWhenIdle && !compactControls && !isHero && !composerFocused
     && value.length === 0 && images.length === 0
     && !normalizedQuotedContext && !queuedPrompt
-    && !isDragging && !sessionDragPreview && !voiceRecorder.isRecording && !showProjectPicker;
+    && !isDragging && !sessionDragPreview && !isRecording && !showProjectPicker;
   useLayoutEffect(() => {
     if (!compactWhenIdle || compactControls) return;
     const form = formRef.current;
@@ -1816,7 +1863,7 @@ export function ThreadComposer({
     controls.forEach((control) => observer?.observe(control));
     observer?.observe(actions);
     return () => observer?.disconnect();
-  }, [compactControls, compactWhenIdle, modelLabel, voiceRecorder.isRecording, workspaceScope]);
+  }, [compactControls, compactWhenIdle, modelLabel, isRecording, workspaceScope, targetPaneControl]);
   const accessControl = workspaceScope && !workspaceControlsHidden ? (
     <WorkspaceAccessMenu
       scope={workspaceScope}
@@ -1841,7 +1888,7 @@ export function ThreadComposer({
       onChange={onWorkspaceScopeChange}
     />
   ) : null;
-  const modelControl = modelLabel && !voiceRecorder.isRecording ? (
+  const modelControl = modelLabel && !isRecording ? (
     <ModelPresetBadge
       label={modelLabel}
       modelDetail={modelDetail}
@@ -1864,21 +1911,21 @@ export function ThreadComposer({
       provider={modelProvider}
       providerLabel={modelProviderLabel}
       needsSetup={modelNeedsSetup}
-      setupAttempt={missingModelForDraft ? modelSetupAttempt : 0}
+      setupAttempt={showModelSetupHint ? modelSetupAttempt : 0}
       isHero={isHero && !compactControls}
       compactMeta={mobileInlineThread}
       iconOnly={mobileInlineThread && Boolean(footerGoal)}
       onClick={modelNeedsSetup ? onModelBadgeClick : undefined}
     />
   ) : null;
-  const usageInMeta = mobileWorkspaceControls || compactControls;
-  const usageControl = !voiceRecorder.isRecording
+  const usageInMeta = mobileWorkspaceControls || narrowUsageControls;
+  const usageControl = !isRecording
     ? renderContextUsage?.({ showLabel: usageInMeta, compactLabel: mobileWorkspaceControls }) : null;
   const inputTextClasses = cn(
     // The native input and its reference overlay must wrap and space text alike.
     "inset-scrollbar w-full resize-none bg-transparent text-composer [text-autospace:no-autospace]",
     mobileInlineThread
-      ? "min-h-[36px] py-[7px] pl-[2.5rem] pr-[2.5rem] leading-[22px]"
+      ? "min-h-[36px] py-[7px] pl-[2.5rem] pr-[2.5rem] leading-[1.375]"
       : cn(
           "[scrollbar-gutter:stable]",
           compactControls
@@ -2024,59 +2071,71 @@ export function ThreadComposer({
             className="flex flex-wrap items-start gap-2 px-3 pt-3"
             aria-label={t("thread.composer.attachImage")}
           >
-            {images.map((img) => (
-              <AttachmentChip
-                key={img.id}
-                image={img}
-                labelRemove={t("thread.composer.remove")}
-                labelEncoding={t("thread.composer.encoding")}
-                normalizedHint={(orig, current) =>
-                  t("thread.composer.normalizedSizeHint", {
-                    orig: formatBytes(orig),
-                    current: formatBytes(current),
-                  })
-                }
-                formatError={(reason) => reason === "too_large"
-                  ? formatUploadTooLarge(img.file.size, img.kind === "video" ? MAX_VIDEO_BYTES : maxFileBytes)
-                  : formatRejection(reason)}
-                onRemove={() => removeChip(img.id)}
-                onKeyDown={onChipKey(img.id)}
-                registerRef={(el) => {
-                  if (el) chipRefs.current.set(img.id, el);
-                  else chipRefs.current.delete(img.id);
-                }}
-              />
-            ))}
+            <AnimatePresence mode="popLayout" initial={false}>
+              {images.map((img) => (
+                <motion.div
+                  key={img.id}
+                  layout={motionAllowed ? "position" : false}
+                  initial={motionAllowed ? { opacity: 0, scale: 0.94 } : false}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={motionAllowed ? { opacity: 0, scale: 0.9 } : undefined}
+                  transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+                >
+                  <AttachmentChip
+                    image={img}
+                    labelRemove={t("thread.composer.remove")}
+                    labelEncoding={t("thread.composer.encoding")}
+                    normalizedHint={(orig, current) =>
+                      t("thread.composer.normalizedSizeHint", {
+                        orig: formatBytes(orig),
+                        current: formatBytes(current),
+                      })
+                    }
+                    formatError={(reason) => reason === "too_large"
+                      ? formatUploadTooLarge(img.file.size, img.kind === "video" ? MAX_VIDEO_BYTES : maxFileBytes)
+                      : formatRejection(reason)}
+                    onRemove={() => removeChip(img.id)}
+                    onKeyDown={onChipKey(img.id)}
+                    registerRef={(el) => {
+                      if (el) chipRefs.current.set(img.id, el);
+                      else chipRefs.current.delete(img.id);
+                    }}
+                  />
+                </motion.div>
+              ))}
+            </AnimatePresence>
           </div>
         ) : null}
-        {normalizedQuotedContext ? (
-          <div
-            className="mx-3 mt-3 flex min-w-0 items-start gap-2 border-l-2 border-muted-foreground/25 pl-3 pr-1 text-muted-foreground"
-            aria-label={t("thread.composer.quotedContext")}
-          >
-            <Quote className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
-            <p className="line-clamp-2 min-w-0 flex-1 text-reading-small">
-              {normalizedQuotedContext}
-            </p>
-            <button
-              type="button"
-              className="touch-target -mr-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              aria-label={t("thread.composer.removeQuotedContext")}
-              onClick={() => {
-                onQuotedContextChange?.(null);
-                requestAnimationFrame(() => textareaRef.current?.focus());
-              }}
+        <AnimatedPresencePanel open={Boolean(normalizedQuotedContext)}>
+          {normalizedQuotedContext ? (
+            <div
+              className="mx-3 mt-3 flex min-w-0 items-start gap-2 border-l-2 border-muted-foreground/25 pl-3 pr-1 text-muted-foreground"
+              aria-label={t("thread.composer.quotedContext")}
             >
-              <X className="h-3.5 w-3.5" aria-hidden />
-            </button>
-          </div>
-        ) : null}
+              <Quote className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+              <p className="line-clamp-2 min-w-0 flex-1 text-reading-small">
+                {normalizedQuotedContext}
+              </p>
+              <button
+                type="button"
+                className="touch-target -mr-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-label={t("thread.composer.removeQuotedContext")}
+                onClick={() => {
+                  onQuotedContextChange?.(null);
+                  requestAnimationFrame(() => textareaRef.current?.focus());
+                }}
+              >
+                <X className="h-3.5 w-3.5" aria-hidden />
+              </button>
+            </div>
+          ) : null}
+        </AnimatedPresencePanel>
         <div
           className="thread-composer-input relative min-w-0"
           data-expandable={expandable || undefined}
           data-expanded={draftExpanded || undefined}
           data-overflowing={draftOverflows || undefined}
-          data-recording={voiceRecorder.isRecording ? "true" : undefined}
+          data-recording={isRecording ? "true" : undefined}
         >
           {placeholder === undefined ? (
             <span className="pointer-events-none invisible absolute h-0 w-0 overflow-hidden">
@@ -2104,8 +2163,16 @@ export function ThreadComposer({
               if (compactWhenIdle) setComposerFocused(true);
             }}
             onChange={mentionInput.onChange}
-            onCompositionStart={mentionInput.onCompositionStart}
-            onCompositionEnd={mentionInput.onCompositionEnd}
+            onCompositionStart={event => {
+              // Provisional IME text must not move the transcript before the user commits it.
+              const input = event.currentTarget;
+              if (nativeDraftSizing) input.style.height = `${input.offsetHeight}px`;
+              mentionInput.onCompositionStart();
+            }}
+            onCompositionEnd={event => {
+              if (nativeDraftSizing) event.currentTarget.style.removeProperty("height");
+              mentionInput.onCompositionEnd();
+            }}
             onKeyDown={onKeyDown}
             onKeyUp={() => setCursorPosition(rawSelection().start)}
             onSelect={() => setCursorPosition(rawSelection().start)}
@@ -2138,12 +2205,12 @@ export function ThreadComposer({
         </div>
         {requiresModelSetup && (
           <p role="status" className="sr-only">
-            {modelSetupAttempt > 0 && hasComposerContent ? t("thread.composer.setupBeforeSending") : null}
+            {showModelSetupHint ? t("thread.composer.setupBeforeSending") : null}
           </p>
         )}
         <div
           className={cn(
-            "thread-composer-footer flex flex-nowrap items-center px-[var(--composer-footer-inset)] motion-safe:transition-[padding-bottom] motion-safe:[transition-duration:220ms] motion-safe:ease-in-out",
+            "thread-composer-footer flex flex-nowrap items-center px-[var(--composer-footer-inset)]",
             isHero
               ? cn(
                   "gap-x-1.5",
@@ -2153,10 +2220,7 @@ export function ThreadComposer({
           )}
         >
           <div
-            className={cn(
-              "thread-composer-footer-primary flex min-w-0 flex-1 basis-0 items-center",
-              isHero ? "gap-1.5" : "gap-2",
-            )}
+            className="thread-composer-footer-primary flex min-w-0 flex-1 basis-0 items-center gap-1"
           >
             <input
               ref={fileInputRef}
@@ -2181,14 +2245,9 @@ export function ThreadComposer({
               <AttachIcon className="h-3.5 w-3.5" />
             </Button>
             {!mobileWorkspaceControls ? accessControl : null}
-            {voiceRecorder.isRecording ? (
-              <VoiceRecordingMeter
-                ariaLabel={voiceRecordingStatusLabel}
-                className="mx-1 flex-1"
-                elapsedLabel={voiceRecorder.elapsedLabel}
-                isHero={isHero}
-                levels={voiceRecorder.levels}
-              />
+            {!mobileWorkspaceControls ? targetPaneControl : null}
+            {recording ? (
+              <VoiceRecordingMeter isHero={isHero} recording={recording} />
             ) : null}
           </div>
           <div
@@ -2213,7 +2272,9 @@ export function ThreadComposer({
                       onClick={toggleDraftSize}
                       className="thread-composer-action thread-composer-round-action touch-target h-[var(--composer-action-size)] w-[var(--composer-action-size)] shrink-0 rounded-xl text-muted-foreground hover:text-foreground"
                     >
-                      {draftExpanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                      <BlurMorph contentKey={draftExpanded ? "min" : "max"} variant="icon">
+                        {draftExpanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                      </BlurMorph>
                     </Button>
                   </TooltipTrigger>
                   <TooltipContent>{draftResizeLabel}</TooltipContent>
@@ -2225,60 +2286,97 @@ export function ThreadComposer({
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button
-                    type={showVoiceButton || showStopButton ? "button" : "submit"}
-                    size="icon"
-                    aria-busy={stopPending || undefined}
-                    disabled={showVoiceButton ? voiceRecorder.buttonDisabled : showStopButton ? interactionDisabled || stopPending : !canSend}
-                    aria-label={
-                      showVoiceButton
-                        ? voiceButtonLabel
-                        : showStopButton
-                          ? t("thread.composer.stop")
-                          : isUserShell ? t("thread.composer.shell.run") : t("thread.composer.send")
-                    }
-                    aria-keyshortcuts={showVoiceButton ? shortcutAria : undefined}
-                    onPointerDown={showVoiceButton ? voiceRecorder.beginPress : undefined}
-                    onPointerUp={showVoiceButton ? voiceRecorder.endPress : undefined}
-                    onPointerCancel={showVoiceButton ? voiceRecorder.endPress : undefined}
-                    onClickCapture={event => {
-                      if (!voiceRecorder.consumeSuppressedClick()) return;
-                      event.preventDefault();
-                      event.stopPropagation();
-                    }}
-                    onClick={showVoiceButton ? voiceRecorder.handleClick : showStopButton ? handleStop : undefined}
-                    className={cn(
-                      "composer-primary-action thread-composer-action thread-composer-round-action touch-target rounded-full bg-clip-padding",
-                      actionState === "stop"
-                        ? "border border-transparent bg-foreground/[0.045] text-foreground/85 hover:bg-foreground/[0.08] hover:text-foreground disabled:text-muted-foreground/50"
-                        : actionState === "voice"
-                          ? "border border-transparent bg-foreground/75 text-background hover:bg-foreground/[0.85] hover:text-background disabled:bg-foreground/[0.12] disabled:text-muted-foreground"
-                          : "border border-transparent bg-foreground text-background hover:bg-foreground/90 hover:text-background disabled:border-foreground disabled:bg-foreground disabled:text-background",
-                      actionState === "send" && "disabled:border-transparent disabled:bg-foreground/[0.12] disabled:text-muted-foreground",
-                      showVoiceButton && voiceRecorder.isRecording && "border-transparent bg-red-500 text-white hover:bg-red-500 hover:text-white",
-                      isHero ? "h-8 w-8" : "h-9 w-9",
-                    )}
-                  >
-                    {isUserShell && actionState === "send"
-                      ? <ToolRunIcon className="h-4 w-4" />
-                      : <ComposerActionIcon state={actionState} />}
-                  </Button>
+                  {(requiresModelSetup || offlineBlocked) && !showVoiceButton && !showStopButton ? (
+                    <span
+                      data-testid={requiresModelSetup ? "composer-send-disabled-trigger" : "composer-send-offline-trigger"}
+                      className="inline-flex cursor-not-allowed rounded-full"
+                      onClick={() => {
+                        if (requiresModelSetup) promptModelSetup();
+                        else promptOfflineSend();
+                      }}
+                    >
+                      <Button
+                        type="submit"
+                        size="icon"
+                        disabled
+                        aria-label={t("thread.composer.send")}
+                        className={cn(
+                          "composer-primary-action thread-composer-action thread-composer-round-action touch-target pointer-events-none rounded-full bg-clip-padding",
+                          "border border-transparent bg-foreground text-background hover:bg-foreground/90 hover:text-background disabled:border-transparent disabled:bg-foreground/[0.12] disabled:text-muted-foreground",
+                          isHero ? "h-8 w-8" : "h-9 w-9",
+                        )}
+                      >
+                        <ComposerActionIcon state={actionState} />
+                      </Button>
+                    </span>
+                  ) : (
+                    <Button
+                      type={showVoiceButton || showStopButton ? "button" : "submit"}
+                      size="icon"
+                      aria-busy={stopPending || undefined}
+                      disabled={showVoiceButton ? voiceRecorder.buttonDisabled : showStopButton ? interactionDisabled || stopPending : !canSend}
+                      aria-label={
+                        showVoiceButton
+                          ? voiceButtonLabel
+                          : showStopButton
+                            ? t("thread.composer.stop")
+                            : isUserShell ? t("thread.composer.shell.run") : t("thread.composer.send")
+                      }
+                      aria-keyshortcuts={showVoiceButton ? shortcutAria : undefined}
+                      onPointerDown={showVoiceButton ? voiceRecorder.beginPress : undefined}
+                      onPointerUp={showVoiceButton ? voiceRecorder.endPress : undefined}
+                      onPointerCancel={showVoiceButton ? voiceRecorder.endPress : undefined}
+                      onClickCapture={event => {
+                        if (!voiceRecorder.consumeSuppressedClick()) return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                      }}
+                      onClick={showVoiceButton ? voiceRecorder.handleClick : showStopButton ? handleStop : undefined}
+                      data-offline-degraded={connectionOffline && actionState === "send" ? "true" : undefined}
+                      className={cn(
+                        "composer-primary-action thread-composer-action thread-composer-round-action touch-target rounded-full bg-clip-padding",
+                        actionState === "stop"
+                          ? "border border-transparent bg-foreground/[0.045] text-foreground/85 hover:bg-foreground/[0.08] hover:text-foreground disabled:text-muted-foreground/50"
+                          : actionState === "voice"
+                            ? "border border-transparent bg-foreground/75 text-background hover:bg-foreground/[0.85] hover:text-background disabled:bg-foreground/[0.12] disabled:text-muted-foreground"
+                            : connectionOffline
+                              ? "border border-amber-500/40 bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+                              : "border border-transparent bg-foreground text-background hover:bg-foreground/90 hover:text-background disabled:border-foreground disabled:bg-foreground disabled:text-background",
+                        actionState === "send" && "disabled:border-transparent disabled:bg-foreground/[0.12] disabled:text-muted-foreground",
+                        showVoiceButton && isRecording && "border-transparent bg-red-500 text-white hover:bg-red-500 hover:text-white",
+                        isHero ? "h-8 w-8" : "h-9 w-9",
+                      )}
+                    >
+                      {isUserShell && actionState === "send"
+                        ? <ToolRunIcon className="h-4 w-4" />
+                        : <ComposerActionIcon state={actionState} />}
+                    </Button>
+                  )}
                 </TooltipTrigger>
                 {showVoiceButton ? (
                   <TooltipContent
                     side="top"
                     align="center"
-                    className="flex items-center gap-2 rounded-full border border-border/70 bg-popover px-3 py-1.5 text-[13px] font-medium text-popover-foreground shadow-[0_8px_24px_rgba(15,23,42,0.13)] dark:border-white/10"
+                    className={cn(
+                      "flex items-center gap-2 rounded-full border border-border/70 bg-popover py-1.5 text-[13px] font-medium text-popover-foreground shadow-[0_8px_24px_rgba(15,23,42,0.13)] dark:border-white/10",
+                      voiceState === "idle" ? "ps-3.5 pe-2" : "px-3.5",
+                    )}
                   >
                     <span>{voiceButtonTooltip}</span>
-                    {voiceRecorder.state === "idle" ? (
+                    {voiceState === "idle" ? (
                       <kbd className="rounded-full bg-muted px-2 py-0.5 font-sans text-[12px] font-semibold leading-none text-muted-foreground dark:bg-white/10">
                         {voiceShortcutLabel}
                       </kbd>
                     ) : null}
                   </TooltipContent>
+                ) : showStopButton && stopHint ? (
+                  <TooltipContent>{stopHint}</TooltipContent>
                 ) : isUserShell ? (
                   <TooltipContent>{t("thread.composer.shell.run")}</TooltipContent>
+                ) : requiresModelSetup && !showStopButton ? (
+                  <TooltipContent>{t("thread.composer.setupBeforeSending")}</TooltipContent>
+                ) : connectionOffline && !showStopButton ? (
+                  <TooltipContent>{t("thread.composer.offlineBeforeSending")}</TooltipContent>
                 ) : null}
               </Tooltip>
             </TooltipProvider>
@@ -2353,10 +2451,10 @@ function QueuedPromptPreview({
           variant="ghost"
           size="sm"
           disabled={disabled}
-          className="h-7 shrink-0 rounded-full px-2 text-[11.5px] font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground dark:hover:bg-white/[0.07]"
+          className="h-7 shrink-0 rounded-full ps-2.5 pe-3 text-[11.5px] font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground dark:hover:bg-white/[0.07]"
           onClick={onGuide}
         >
-          <CornerDownRight className="mr-1 h-3 w-3" aria-hidden />
+          <CornerDownRight className="me-1 h-3 w-3" aria-hidden />
           {guideLabel}
         </Button>
         <Button
@@ -2500,11 +2598,12 @@ function AttachmentChip({
       ? normalizedHint(image.file.size, image.encodedBytes)
       : formatBytes(image.file.size);
   const isThumbnail = image.kind === "image" && image.status !== "error";
+  const isCompact = image.kind === "file";
   const error = image.status === "error" && image.error ? formatError(image.error) : null;
 
   return (
-    <div className="flex w-24 max-w-full shrink-0 flex-col gap-1" data-testid="composer-chip">
-      <AttachmentCard buttonId={`attachment-info-${image.id}`} name={image.file.name} description={sizeLabel} invalid={!!error}
+    <div className={cn("flex max-w-full shrink-0 flex-col gap-1", isCompact ? "w-44" : "w-24")} data-testid="composer-chip">
+      <AttachmentCard buttonId={`attachment-info-${image.id}`} name={image.file.name} description={sizeLabel} invalid={!!error} layout={isCompact ? "compact" : "square"}
         action={<button type="button" ref={registerRef} onClick={onRemove} onKeyDown={onKeyDown}
           aria-label={labelRemove} aria-description={image.file.name} title={labelRemove}
           className={cn(attachmentCardActionClassName, "group/remove focus-visible:bg-black/50 focus-visible:ring-white")}>
@@ -2513,7 +2612,7 @@ function AttachmentChip({
           </span>
         </button>}>
         {isThumbnail && image.previewUrl ? <img src={image.previewUrl} alt={image.file.name} loading="eager" draggable={false}
-          className="h-full w-full object-cover" /> : <AttachmentTypeFace name={image.file.name} kind={image.kind} />}
+          className="h-full w-full object-cover" /> : <AttachmentTypeFace name={image.file.name} kind={image.kind} layout={isCompact ? "compact" : "square"} displayName={image.file.name} subtitle={sizeLabel} />}
         {image.status === "encoding" ? <span className="absolute inset-0 flex items-center justify-center bg-background/60" aria-label={labelEncoding}>
           <LoadingRing className="h-4 w-4" />
         </span> : null}

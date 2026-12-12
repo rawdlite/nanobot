@@ -14,8 +14,10 @@ import hashlib
 import json
 import mimetypes
 import re
+import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard, TypeVar, cast
@@ -39,7 +41,19 @@ from nanobot.session.session_handles import (
     SessionHandle,
     SessionHandleResolver,
 )
+from nanobot.utils.cancellation import shield_and_drain
+from nanobot.utils.network_address import local_url_authority
 from nanobot.webui.automation_routes import WebUIAutomationRoutes
+from nanobot.webui.channel_history import (
+    ChannelHistoryMedia,
+    ChannelHistoryPage,
+    build_channel_prompt_index,
+    build_channel_thread,
+    channel_catalog_text,
+    external_session_title,
+    has_public_channel_history,
+    read_channel_history,
+)
 from nanobot.webui.file_preview import (
     WebUIFilePreviewError,
     file_preview_availability_payload,
@@ -56,9 +70,6 @@ from nanobot.webui.http_utils import (
     combined_list_header as _combined_list_header,
 )
 from nanobot.webui.http_utils import etag_matches as _etag_matches
-from nanobot.webui.http_utils import (
-    host_for_url as _host_for_url,
-)
 from nanobot.webui.http_utils import (
     http_error as _http_error,
 )
@@ -99,7 +110,14 @@ from nanobot.webui.mutation import MutationResult
 from nanobot.webui.recovery import RecoveryActionError
 from nanobot.webui.session_automations import serialize_automation_jobs
 from nanobot.webui.session_context import session_context_payload
-from nanobot.webui.session_identity import is_webui_session_key, webui_chat_id
+from nanobot.webui.session_identity import (
+    WEBUI_SESSION_STORAGE_PREFIX,
+    channel_session_chat_id,
+    channel_session_key,
+    is_webui_session_key,
+    session_catalog_key_patterns,
+    webui_chat_id,
+)
 from nanobot.webui.session_list_index import (
     WEBUI_SESSION_INDEX_INTERNAL_FIELDS,
     indexed_workspace_scope,
@@ -126,6 +144,7 @@ from nanobot.webui.skills_marketplace import (
     trending_marketplace_skills,
 )
 from nanobot.webui.star_prompt import update_star_prompt
+from nanobot.webui.title_context import WEBUI_TITLE_MAX_CHARS, normalize_webui_title
 from nanobot.webui.transcript import (
     TranscriptReplayStats,
     build_session_thread_response,
@@ -241,6 +260,18 @@ def _decode_api_key(raw_key: str) -> str | None:
     return key
 
 
+def _decode_session_history_key(raw_key: str) -> str | None:
+    if (compact := _decode_api_key(raw_key)) is not None:
+        return compact
+    # Decode one path segment exactly once. Channel addresses can include
+    # characters such as `!`, `@`, `#`, and `/` that are not native WebUI IDs.
+    try:
+        key = unquote(raw_key, errors="strict")
+    except UnicodeDecodeError:
+        return None
+    return key if external_session_title(key) is not None else None
+
+
 def _default_model_name_from_config(config_path: Path | None = None) -> str | None:
     try:
         from nanobot.config.loader import load_config
@@ -275,10 +306,54 @@ class _HistoryProjection(Protocol[_ProjectionResult]):
     def __call__(self, request: WsRequest, key: str, /, *, history: HistoryReader) -> _ProjectionResult: ...
 
 
+_ThreadCacheKey = tuple[str, str, bool, int, int]
+
+
 @dataclass
 class _PreparedThreadResponse:
     data: dict[str, Any]
     headers: list[tuple[str, str]]
+    cache_key: _ThreadCacheKey | None = None
+
+
+_DEFAULT_BUILD_WEBUI_THREAD_RESPONSE = build_webui_thread_response
+_THREAD_CACHE_LOCK = threading.Lock()
+_THREAD_CACHE_MAX_ENTRIES = 64
+_THREAD_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_THREAD_ENCODED_CACHE: OrderedDict[_ThreadCacheKey, tuple[bytes, list[tuple[str, str]]]] = OrderedDict()
+_thread_cache_bytes = 0
+
+
+def _get_cached_thread_bytes(
+    key: _ThreadCacheKey,
+) -> tuple[bytes, list[tuple[str, str]]] | None:
+    with _THREAD_CACHE_LOCK:
+        entry = _THREAD_ENCODED_CACHE.get(key)
+        if entry is not None:
+            _THREAD_ENCODED_CACHE.move_to_end(key)
+        return entry
+
+
+def _put_cached_thread_bytes(
+    key: _ThreadCacheKey,
+    body: bytes,
+    extra_headers: list[tuple[str, str]],
+) -> None:
+    global _thread_cache_bytes
+    if len(body) > _THREAD_CACHE_MAX_BYTES // 4:
+        return
+    with _THREAD_CACHE_LOCK:
+        existing = _THREAD_ENCODED_CACHE.pop(key, None)
+        if existing is not None:
+            _thread_cache_bytes -= len(existing[0])
+        _THREAD_ENCODED_CACHE[key] = (body, extra_headers)
+        _thread_cache_bytes += len(body)
+        while (
+            len(_THREAD_ENCODED_CACHE) > _THREAD_CACHE_MAX_ENTRIES
+            or _thread_cache_bytes > _THREAD_CACHE_MAX_BYTES
+        ):
+            _, (evicted, _) = _THREAD_ENCODED_CACHE.popitem(last=False)
+            _thread_cache_bytes -= len(evicted)
 
 
 def _encode_thread_response(data: dict[str, Any], *, graph_references: bool, **kwargs: Any) -> Response:
@@ -354,6 +429,7 @@ class GatewayHTTPHandler:
         mcp_apply_proxy: Callable[[str, str], None] | None = None,
         image_generation_reload: Callable[[], Awaitable[dict[str, Any]]] | None = None,
         skill_state_action: Callable[[set[str]], None] | None = None,
+        request_gateway_stop: Callable[[], None] | None = None,
         recovery_action: (
             Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None
         ) = None,
@@ -383,12 +459,14 @@ class GatewayHTTPHandler:
         )
         self.skill_state_action = skill_state_action
         self.recovery_action = recovery_action
+        self.request_gateway_stop = request_gateway_stop
         self.subagent_manager = subagent_manager
         self.discard_session = discard_session
         self._skill_install_lock = asyncio.Lock()
         self.automation_routes = automation_routes
         self._log = log
         self._runtime_surface = runtime_surface
+        self._channel_runtime_status = channel_runtime_status
 
         from nanobot.webui.settings_api import runtime_capabilities as _rc
         from nanobot.webui.settings_routes import WebUISettingsRouter
@@ -413,6 +491,10 @@ class GatewayHTTPHandler:
             mcp_oauth_redirect_uri=self._mcp_oauth_redirect_uri,
         )
 
+    def gateway_identity(self) -> dict[str, object]:
+        from nanobot.webui.client_contract import gateway_identity
+
+        return gateway_identity(self.tokens.instance_id, can_stop_gateway=self.request_gateway_stop is not None)
 
     def check_api_token(self, request: WsRequest) -> bool:
         if getattr(request, "_nanobot_trusted_proxy_authenticated", False):
@@ -558,7 +640,7 @@ class GatewayHTTPHandler:
         if response is not None:
             return response
 
-        response = await self._dispatch_misc_routes(connection, request, got)
+        response = await self._dispatch_misc_routes(request, got)
         if response is not None:
             return response
 
@@ -571,6 +653,7 @@ class GatewayHTTPHandler:
                 self._serve_static,
                 got,
                 accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
+                if_none_match=_case_insensitive_header(request.headers, "If-None-Match"),
             )
             if response is not None:
                 return response
@@ -692,9 +775,7 @@ class GatewayHTTPHandler:
             elif not is_local_browser:
                 return _http_error(403, "bootstrap is localhost-only")
 
-        from nanobot.webui.client_contract import gateway_identity
-
-        terminal = gateway_identity(self.tokens.instance_id)
+        terminal = self.gateway_identity()
         if terminal_probe:
             # Capability probing does not allocate credentials or acquire client leases.
             return _http_json_response(terminal, extra_headers=_NO_STORE_HEADERS)
@@ -762,7 +843,7 @@ class GatewayHTTPHandler:
             return self.config.public_ws_url
         host = _safe_host_header(_case_insensitive_header(headers, "Host"))
         if not host:
-            host = _host_for_url(self.config.host, self.config.port)
+            host = local_url_authority(self.config.host, self.config.port)
         proto = _case_insensitive_header(headers, "X-Forwarded-Proto")
         proto = proto.split(",", 1)[0].strip().lower()
         secure = proto in {"https", "wss"} or bool(self.config.ssl_certfile.strip())
@@ -778,20 +859,26 @@ class GatewayHTTPHandler:
         return urlunsplit((scheme, public_ws_url.netloc, MCP_OAUTH_CALLBACK_PATH, "", ""))
 
 
-    def _authorize_websocket_session(self, request: WsRequest, raw_key: str) -> str | Response:
+    def _authorize_websocket_session(
+        self, request: WsRequest, raw_key: str, *, allow_channel_history: bool = False,
+    ) -> str | Response:
         if not self.check_api_token(request):
             return _http_error(401, "Unauthorized")
-        decoded_key = _decode_api_key(raw_key)
+        decoded_key = _decode_session_history_key(raw_key) if allow_channel_history else _decode_api_key(raw_key)
         if decoded_key is None:
             return _http_error(400, "invalid session key")
-        if not _is_websocket_channel_session_key(decoded_key):
+        if not _is_websocket_channel_session_key(decoded_key) and not (
+            allow_channel_history and external_session_title(decoded_key) is not None
+        ):
             return _http_error(404, "session not found")
         return decoded_key
 
     async def _dispatch_session_routes(self, request: WsRequest, got: str) -> Response | None:
         m = _SESSION_PROMPTS_RE.fullmatch(got)
         if m:
-            return await self._project_session_history(request, m.group(1), self._handle_prompt_index_get)
+            return await self._project_session_history(
+                request, m.group(1), self._handle_prompt_index_get, channel="prompts",
+            )
 
         m = _SESSION_TRACE_DETAIL_RE.match(got)
         if m:
@@ -811,7 +898,7 @@ class GatewayHTTPHandler:
 
         m = _SESSION_AUTOMATIONS_RE.match(got)
         if m:
-            return self._handle_session_automations(request, m.group(1))
+            return await asyncio.to_thread(self._handle_session_automations, request, m.group(1))
 
         m = _SESSION_SUBAGENT_THREAD_RE.fullmatch(got)
         if m:
@@ -904,7 +991,11 @@ class GatewayHTTPHandler:
                 text, workspace_path=scope.project_path,
             ),
         )
-        return _http_json_response(data, extra_headers=_NO_STORE_HEADERS)
+        return _http_json_response(
+            data,
+            accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
+            extra_headers=_NO_STORE_HEADERS,
+        )
 
     async def _handle_session_context_get(self, request: WsRequest, key: str) -> Response:
         decoded_key = self._authorize_websocket_session(request, key)
@@ -925,11 +1016,17 @@ class GatewayHTTPHandler:
         if not isinstance(archived, bool):
             return MutationResult.failure(400, "archived must be a boolean")
         if not _is_archive_key_list(keys):
-            return MutationResult.failure(400, "keys must be an array of WebUI session keys")
-        if self.session_manager is None:
+            return MutationResult.failure(400, "keys must be an array of conversation keys")
+        manager = self.session_manager
+        if manager is None:
             return MutationResult.failure(503, "session manager unavailable")
-        await ensure_webui_archives_imported(self.session_manager.state)
-        await self.session_manager.state.set_archived(keys, archived)
+        channel_keys = {key for key in keys if not is_webui_session_key(key)}
+        if channel_keys and not await manager.state.query_metadata(lambda rows: channel_keys.issubset(
+            row["key"] for row in rows if manager.types.public_history(row["metadata"])
+        ), keys=list(channel_keys)):
+            return MutationResult.failure(404, "session not found")
+        await ensure_webui_archives_imported(manager.state)
+        await manager.state.set_archived(keys, archived)
         return MutationResult.success({"ok": True})
 
     async def _handle_sessions_list(self, request: WsRequest) -> Response:
@@ -941,11 +1038,7 @@ class GatewayHTTPHandler:
         if query_params.get("view") == ["workbench-keys"]:
             # Capture drafts first: accepting their first message moves them into the store.
             keys = self.workspaces.staged_chat_keys()
-            manager = self.session_manager
-            keys.update(await manager.state.query_metadata(lambda rows: [
-                row["key"] for row in rows
-                if is_webui_session_key(row["key"]) and manager.types.public_history(row["metadata"])
-            ]))
+            keys.update(await self.session_manager.state.webui_history_keys(WEBUI_SESSION_STORAGE_PREFIX))
             return _http_json_response({"keys": sorted(keys)}, extra_headers=_NO_STORE_HEADERS)
         values = query_params.get("archived")
         if values is not None and values not in (["true"], ["false"]):
@@ -955,25 +1048,30 @@ class GatewayHTTPHandler:
         accept_encoding = _combined_list_header(request.headers, "Accept-Encoding")
 
         resolver = SessionHandleResolver(self.session_manager)
+        # Snapshot on the gateway loop, before the catalog is rendered on a storage worker.
+        runtimes = self._channel_runtime_status() if self._channel_runtime_status else {}
+        enabled_platforms = {row["owner"] for row in runtimes.values() if row.get("enabled")}
 
         def render(handles: dict[str, SessionHandle], stored: list[dict[str, Any]]) -> Response:
-            return _http_json_response(self._sessions_list_payload(handles, stored), accept_encoding=accept_encoding)
+            return _http_json_response(self._sessions_list_payload(handles, stored, enabled_platforms), accept_encoding=accept_encoding)
 
-        def snapshot(stored: list[dict[str, Any]]) -> Response | None:
-            handles = resolver.handles_from_metadata(stored, filtered=archived is not None)
+        def snapshot(stored: list[dict[str, Any]], headers: list[dict[str, Any]]) -> Response | None:
+            handles = resolver.handles_from_metadata(stored, headers=headers)
             return render(handles, stored) if handles is not None else None
 
-        query = self.session_manager.state.query_metadata
-        response = await query(snapshot, archived=archived)
+        state = self.session_manager.state
+        patterns = await asyncio.to_thread(session_catalog_key_patterns)
+        response = await state.query_webui_catalog(snapshot, archived=archived, key_patterns=patterns)
         if response is not None:
             return response
         handles = await resolver.alist_all_by_key()
-        return await query(lambda stored: render(handles, stored), archived=archived)
+        return await state.query_metadata(lambda stored: render(handles, stored), archived=archived, key_patterns=patterns)
 
     def _sessions_list_payload(
         self,
         handles: dict[str, SessionHandle],
         stored_sessions: list[dict[str, Any]],
+        enabled_platforms: set[str],
     ) -> dict[str, Any]:
         assert self.session_manager is not None
         from nanobot.session.webui_turns import latest_live_websocket_turn
@@ -981,37 +1079,60 @@ class GatewayHTTPHandler:
         sessions = list_webui_sessions(self.session_manager, stored_sessions)
         cleaned: list[dict[str, Any]] = []
         default_scope: WorkspaceScope | None = None
+        channel_scope: WorkspaceScope | None = None
         scopes: dict[str, WorkspaceScope] = {}
         for s in sessions:
             key = s.get("key")
-            if not (isinstance(key, str) and is_webui_session_key(key)):
+            if not isinstance(key, str):
+                continue
+            native = is_webui_session_key(key)
+            channel_title = None if native else external_session_title(key)
+            if not native and channel_title is None:
                 continue
             row = {
                 k: v
                 for k, v in s.items()
                 if k != "path" and k not in WEBUI_SESSION_INDEX_INTERNAL_FIELDS
             }
-            # Keep the additive recovery field absent for ordinary sessions so
-            # older clients and compact list responses stay unchanged.
-            if row.get("recovery_state") is None:
-                row.pop("recovery_state", None)
-            chat_id = key.split(":", 1)[1]
+            if channel_title is not None:
+                chat_id = channel_session_chat_id(key)
+                assert chat_id is not None
+                row["kind"] = "channel"
+                row["channel_platform_enabled"] = key.partition(":")[0].partition(".")[0] in enabled_platforms
+                row["chat_id"] = chat_id
+                preview = channel_catalog_text(row["preview"], key, chat_id)
+                row["preview"] = preview
+                title = channel_catalog_text(row["title"], key, chat_id)
+                row["title"] = channel_title
+                for label in (title, preview):
+                    if not label or label == channel_title:
+                        continue
+                    if len(label) > WEBUI_TITLE_MAX_CHARS:
+                        label = label[: WEBUI_TITLE_MAX_CHARS - 1].rstrip() + "…"
+                    if safe_title := normalize_webui_title(label):
+                        row["title"] = safe_title
+                        break
+                if channel_scope is None:
+                    channel_scope = self.workspaces.gateway_default_scope()
+                scope = channel_scope
+            else:
+                chat_id = key.split(":", 1)[1]
+                if default_scope is None:
+                    default_scope = self.workspaces.default_scope()
+                scope_present, raw_scope = indexed_workspace_scope(s)
+                if scope_present:
+                    scope_key = json.dumps(raw_scope, ensure_ascii=False, sort_keys=True)
+                    scope = scopes.get(scope_key)
+                    if scope is None:
+                        scope = self.workspaces.scope_for_indexed_metadata(
+                            raw_scope, scope_present=True, default_scope=default_scope,
+                        )
+                        scopes[scope_key] = scope
+                else:
+                    scope = default_scope
             turn = latest_live_websocket_turn(chat_id)
             if turn is not None:
                 row["run_started_at"] = turn[0]
-            if default_scope is None:
-                default_scope = self.workspaces.default_scope()
-            scope_present, raw_scope = indexed_workspace_scope(s)
-            if scope_present:
-                scope_key = json.dumps(raw_scope, ensure_ascii=False, sort_keys=True)
-                scope = scopes.get(scope_key)
-                if scope is None:
-                    scope = self.workspaces.scope_for_indexed_metadata(
-                        raw_scope, scope_present=True, default_scope=default_scope,
-                    )
-                    scopes[scope_key] = scope
-            else:
-                scope = default_scope
             row["workspace_scope"] = scope.payload()
             row["project_locked"] = True
             handle = handles.get(key)
@@ -1038,14 +1159,71 @@ class GatewayHTTPHandler:
 
     async def _project_session_history(
         self, request: WsRequest, key: str, project: _HistoryProjection[_ProjectionResult],
+        *, channel: Literal["thread", "prompts"] | None = None,
     ) -> _ProjectionResult | Response:
-        decoded = self._authorize_websocket_session(request, key)
+        decoded = self._authorize_websocket_session(request, key, allow_channel_history=channel is not None)
         if isinstance(decoded, Response):
             return decoded
+        if channel is not None and (alias := channel_session_chat_id(decoded)) is not None:
+            return await shield_and_drain(asyncio.to_thread(
+                self._handle_channel_history_get, request, decoded, alias, channel,
+            ))
         if self.session_manager is None:
             return _http_error(503, "session manager unavailable")
         return await self.session_manager.state.project_history(
             decoded, lambda history: project(request, decoded, history=history),
+        )
+
+    def _handle_channel_history_get(
+        self, request: WsRequest, key: str, chat_id: str, kind: Literal["thread", "prompts"],
+    ) -> Response:
+        from nanobot.session.webui_turns import latest_live_websocket_turn
+
+        if self.session_manager is None:
+            return _http_error(503, "session manager unavailable")
+        query = _parse_query(request.path)
+        if_none_match = _case_insensitive_header(request.headers, "If-None-Match")
+        variant: dict[str, Any] = {"kind": kind, "gateway_instance": self.tokens.instance_id}
+        if kind == "thread":
+            try:
+                page = ChannelHistoryPage.from_query(
+                    _query_first(query, "limit"), _query_first(query, "before"),
+                    _query_first(query, "after"), _query_first(query, "direction"),
+                )
+            except ValueError as exc:
+                return _http_error(400, str(exc))
+            scope = self.workspaces.gateway_default_scope().payload()
+            media = ChannelHistoryMedia(self.media, chat_id, self.workspaces.restricted_default_scope())
+            started_at, active_turn_id = latest_live_websocket_turn(chat_id) or (None, None)
+            variant.update(
+                page=(page.limit, page.before, page.after), workspace_scope=scope,
+                active_turn_id=active_turn_id, started_at=started_at,
+            )
+
+            def project(generation: str, messages: Iterator[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
+                data = build_channel_thread(
+                    key, chat_id, generation, messages, page=page, media=media,
+                    active_turn_id=active_turn_id, running=started_at is not None,
+                )
+                data["workspace_scope"] = scope
+                return data
+        else:
+            def project(generation: str, messages: Iterator[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
+                return build_channel_prompt_index(key, chat_id, generation, messages)
+
+        result = read_channel_history(
+            self.session_manager, key, variant=variant, project=project,
+            not_modified=lambda revision: _etag_matches(if_none_match, _quoted_etag(revision)),
+        )
+        if result is None:
+            return _http_error(404, "session not found")
+        headers = [*_NO_STORE_HEADERS, ("ETag", _quoted_etag(result.revision))]
+        if result.data is None:
+            return _http_response(b"", status=304, extra_headers=headers)
+        result.data["revision"] = result.revision
+        return _http_json_response(
+            result.data, accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
+            extra_headers=headers,
         )
 
     def _handle_prompt_index_get(self, request: WsRequest, decoded_key: str, *, history: HistoryReader) -> Response:
@@ -1093,7 +1271,7 @@ class GatewayHTTPHandler:
             return self._handle_webui_thread_get(request, key, history=history, diagnostics=diagnostics)
 
         try:
-            prepared = await self._project_session_history(request, key, project)
+            prepared = await self._project_session_history(request, key, project, channel="thread")
             if isinstance(prepared, _PreparedThreadResponse):
                 response = await asyncio.to_thread(
                     _encode_thread_response, prepared.data,
@@ -1101,6 +1279,12 @@ class GatewayHTTPHandler:
                     accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
                     extra_headers=prepared.headers, metrics=diagnostics.response,
                 )
+                if prepared.cache_key is not None and response.status_code == 200:
+                    cached_headers = list(prepared.headers)
+                    cached_headers.append(("Vary", "Accept-Encoding"))
+                    if response.headers.get("Content-Encoding") == "gzip":
+                        cached_headers.append(("Content-Encoding", "gzip"))
+                    _put_cached_thread_bytes(prepared.cache_key, bytes(response.body), cached_headers)
             else:
                 response = prepared
         finally:
@@ -1212,10 +1396,32 @@ class GatewayHTTPHandler:
             "workspace_scope": scope_payload,
         }
         revision = webui_transcript_revision(decoded_key, history=history, variant=revision_variant)
+        thread_cache_key: _ThreadCacheKey | None = None
         if revision is not None:
             etag = _quoted_etag(revision)
             if _etag_matches(_case_insensitive_header(request.headers, "If-None-Match"), etag):
                 return _http_response(b"", status=304, extra_headers=[*_NO_STORE_HEADERS, ("ETag", etag)])
+            if active_turn_id is None and build_webui_thread_response is _DEFAULT_BUILD_WEBUI_THREAD_RESPONSE:
+                from nanobot.webui.transcript import transcript_page_budget
+
+                want_gzip = _accepts_gzip(_combined_list_header(request.headers, "Accept-Encoding"))
+                max_page_records, max_page_bytes = transcript_page_budget()
+                thread_cache_key = (
+                    str(history.storage_path),
+                    revision,
+                    want_gzip,
+                    max_page_records,
+                    max_page_bytes,
+                )
+                cached_entry = _get_cached_thread_bytes(thread_cache_key)
+                if cached_entry is not None:
+                    cached_body, cached_headers = cached_entry
+                    return _http_response(
+                        cached_body,
+                        status=200,
+                        content_type="application/json; charset=utf-8",
+                        extra_headers=cached_headers,
+                    )
         build_started = time.perf_counter()
         replay_stats = diagnostics.transcript if diagnostics is not None else TranscriptReplayStats()
         data = build_webui_thread_response(
@@ -1249,7 +1455,7 @@ class GatewayHTTPHandler:
             response_headers.append(("ETag", _quoted_etag(revision)))
             data["revision"] = revision
         return _PreparedThreadResponse(
-            data=data, headers=response_headers,
+            data=data, headers=response_headers, cache_key=thread_cache_key,
         )
 
     def _handle_webui_trace_detail_get(self, request: WsRequest, decoded_key: str, *, history: HistoryReader) -> Response:
@@ -1285,13 +1491,20 @@ class GatewayHTTPHandler:
             if is_probe and not metadata_only and e.status in {400, 403, 404, 413, 415}:
                 return _http_json_response({"available": False}, extra_headers=_NO_STORE_HEADERS)
             return _http_error(e.status, e.message)
-        return _http_json_response(payload, extra_headers=_NO_STORE_HEADERS)
+        return _http_json_response(
+            payload,
+            accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
+            extra_headers=_NO_STORE_HEADERS,
+        )
 
     def _handle_session_automations(self, request: WsRequest, key: str) -> Response:
         decoded_key = self._authorize_websocket_session(request, key)
         if isinstance(decoded_key, Response):
             return decoded_key
-        return _http_json_response(self.automation_routes.session_payload(decoded_key))
+        return _http_json_response(
+            self.automation_routes.session_payload(decoded_key),
+            accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
+        )
 
     async def _handle_session_delete(self, key: str, params: MutationParams) -> MutationResult:
         if self.session_manager is None:
@@ -1338,21 +1551,26 @@ class GatewayHTTPHandler:
             sig,
             payload,
             request=request,
-            scope_for_session=self.workspaces.existing_scope_for_session_key,
+            scope_for_session=self._media_scope_for_session,
         )
 
+    def _media_scope_for_session(self, reference: str) -> WorkspaceScope | None:
+        key = channel_session_key(reference)
+        if key is None:
+            return self.workspaces.existing_scope_for_session_key(reference)
+        if self.session_manager is not None and has_public_channel_history(self.session_manager, key):
+            return self.workspaces.restricted_default_scope()
+        return None
 
-    async def _dispatch_misc_routes(
-        self, connection: Any, request: WsRequest, got: str
-    ) -> Response | None:
+    async def _dispatch_misc_routes(self, request: WsRequest, got: str) -> Response | None:
         if got == "/api/sessions":
             return await self._handle_sessions_list(request)
         if got == "/api/commands":
             return self._handle_commands(request)
         if got == "/api/workspaces/directories":
-            return await self._handle_workspace_directories(connection, request)
+            return await self._handle_workspace_directories(request)
         if got == "/api/workspaces":
-            return await asyncio.to_thread(self._handle_workspaces, connection, request)
+            return await asyncio.to_thread(self._handle_workspaces, request)
         if got == "/api/webui/skills/search":
             return await self._handle_webui_skills_search(request)
         if got == "/api/webui/skills/trending":
@@ -1371,15 +1589,21 @@ class GatewayHTTPHandler:
     def _handle_commands(self, request: WsRequest) -> Response:
         if not self.check_api_token(request):
             return _http_error(401, "Unauthorized")
-        return _http_json_response({"commands": builtin_command_palette()})
+        return _http_json_response(
+            {"commands": builtin_command_palette()},
+            accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
+        )
 
-    def _handle_workspaces(self, connection: Any, request: WsRequest) -> Response:
+    def _handle_workspaces(self, request: WsRequest) -> Response:
         if not self.check_api_token(request):
             return _http_error(401, "Unauthorized")
         payload = self.workspaces.payload(can_change_project=True)  # Owner API authentication above.
         if _query_first(_parse_query(request.path), "locations") == "1":
             payload["locations"] = workspace_locations()
-        return _http_json_response(payload)
+        return _http_json_response(
+            payload,
+            accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
+        )
 
     def _handle_workspace_favorite(self, payload: dict[str, Any]) -> MutationResult:
         try:
@@ -1397,7 +1621,7 @@ class GatewayHTTPHandler:
             return MutationResult.failure(exc.status, exc.message)
         return MutationResult.success(project)
 
-    async def _handle_workspace_directories(self, connection: Any, request: WsRequest) -> Response:
+    async def _handle_workspace_directories(self, request: WsRequest) -> Response:
         if not self.check_api_token(request):
             return _http_error(401, "Unauthorized")
         query = _parse_query(request.path)
@@ -1412,7 +1636,10 @@ class GatewayHTTPHandler:
             )
         except WorkspaceScopeError as exc:
             return _http_error(exc.status, exc.message)
-        return _http_json_response(dict(payload))
+        return _http_json_response(
+            dict(payload),
+            accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
+        )
 
     async def _load_webui_skills(self) -> dict[str, Any]:
         return await asyncio.to_thread(
@@ -1424,7 +1651,10 @@ class GatewayHTTPHandler:
     async def _handle_webui_skills(self, request: WsRequest) -> Response:
         if not self.check_api_token(request):
             return _http_error(401, "Unauthorized")
-        return _http_json_response(await self._load_webui_skills())
+        return _http_json_response(
+            await self._load_webui_skills(),
+            accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
+        )
 
     async def _handle_webui_skills_search(self, request: WsRequest) -> Response:
         if not self.check_api_token(request):
@@ -1588,7 +1818,10 @@ class GatewayHTTPHandler:
         )
         if payload is None:
             return _http_error(404, "skill not found")
-        return _http_json_response(payload)
+        return _http_json_response(
+            payload,
+            accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
+        )
 
     async def _handle_webui_sidebar_state(self, request: WsRequest) -> Response:
         if not self.check_api_token(request):
@@ -1598,7 +1831,10 @@ class GatewayHTTPHandler:
         except (OSError, ValueError):
             self._log.exception("failed to read webui sidebar state")
             return _http_error(500, "failed to read sidebar state")
-        return _http_json_response(state)
+        return _http_json_response(
+            state,
+            accept_encoding=_combined_list_header(request.headers, "Accept-Encoding"),
+        )
 
     async def _handle_webui_sidebar_state_update(self, payload: dict[str, Any]) -> MutationResult:
         state_value = payload.get("state")
@@ -1629,6 +1865,7 @@ class GatewayHTTPHandler:
         request_path: str,
         *,
         accept_encoding: str = "",
+        if_none_match: str = "",
     ) -> Response | None:
         assert self.static_dist_path is not None
         rel = request_path.lstrip("/")
@@ -1664,16 +1901,26 @@ class GatewayHTTPHandler:
                 response_path = gzip_candidate
                 extra_headers.append(("Content-Encoding", "gzip"))
         try:
-            body = response_path.read_bytes()
+            stat = response_path.stat()
+            etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+            if candidate.name == "index.html":
+                cache = "no-cache"
+            else:
+                cache = "public, max-age=31536000, immutable"
+            extra_headers.append(("ETag", etag))
+            if if_none_match and _etag_matches(if_none_match, etag):
+                return _http_response(
+                    b"",
+                    status=304,
+                    content_type=f"{ctype}; charset=utf-8" if utf8_text else ctype,
+                    extra_headers=[("Cache-Control", cache), *extra_headers],
+                )
+            body = _read_static_bytes_cached(response_path, stat.st_mtime_ns, stat.st_size)
         except OSError as e:
             self._log.warning("static: failed to read {}: {}", response_path, e)
             return _http_error(500, "Internal Server Error")
         if utf8_text:
             ctype = f"{ctype}; charset=utf-8"
-        if candidate.name == "index.html":
-            cache = "no-cache"
-        else:
-            cache = "public, max-age=31536000, immutable"
         return _http_response(
             body,
             status=200,
@@ -1682,12 +1929,45 @@ class GatewayHTTPHandler:
         )
 
 
+_STATIC_CACHE_LOCK = threading.Lock()
+_STATIC_CACHE_MAX_ENTRIES = 256
+_STATIC_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_STATIC_CACHE: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+_static_cache_bytes = 0
+
+
+def _read_static_bytes_cached(path: Path, mtime_ns: int, size: int) -> bytes:
+    global _static_cache_bytes
+    key = (str(path), mtime_ns, size)
+    with _STATIC_CACHE_LOCK:
+        cached = _STATIC_CACHE.get(key)
+        if cached is not None:
+            _STATIC_CACHE.move_to_end(key)
+            return cached
+    data = path.read_bytes()
+    if len(data) <= _STATIC_CACHE_MAX_BYTES // 4:
+        with _STATIC_CACHE_LOCK:
+            if key not in _STATIC_CACHE:
+                _STATIC_CACHE[key] = data
+                _static_cache_bytes += len(data)
+                while (
+                    len(_STATIC_CACHE) > _STATIC_CACHE_MAX_ENTRIES
+                    or _static_cache_bytes > _STATIC_CACHE_MAX_BYTES
+                ):
+                    _, evicted = _STATIC_CACHE.popitem(last=False)
+                    _static_cache_bytes -= len(evicted)
+    return data
+
+
 def _is_string_list(value: object) -> TypeGuard[list[str]]:
     return isinstance(value, list) and all(isinstance(item, str) for item in cast(list[object], value))
 
 
 def _is_archive_key_list(value: object) -> TypeGuard[list[str]]:
-    return _is_string_list(value) and all(_API_KEY_RE.fullmatch(key) and webui_chat_id(key) for key in value)
+    return _is_string_list(value) and all(
+        (_API_KEY_RE.fullmatch(key) and webui_chat_id(key)) or external_session_title(key) is not None
+        for key in value
+    )
 
 
 def _is_websocket_channel_session_key(key: str) -> bool:

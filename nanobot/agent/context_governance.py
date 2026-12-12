@@ -21,6 +21,7 @@ from uuid import uuid4
 from loguru import logger
 
 from nanobot.agent.context import TranscriptInput, message_content_blocks
+from nanobot.agent.tools.tool_search import is_discovery_search
 from nanobot.context_sources import drain_system_sources
 from nanobot.events import NO_EVENTS, ContextCompactionEvent, EventSink
 from nanobot.providers.base import (
@@ -73,11 +74,11 @@ class MeasuredArchivePrefix:
 
 
 HistoryConsolidator = Callable[
-    [list[dict[str, Any]], str | None, MeasuredArchivePrefix | None],
+    [list[dict[str, Any]], MeasuredArchivePrefix | None],
     Awaitable[str | None],
 ]
 ProviderCompactionConsolidator = Callable[
-    [ProviderConversationState, list[dict[str, Any]], str | None],
+    [ProviderConversationState, list[dict[str, Any]]],
     Awaitable[str | None],
 ]
 
@@ -170,7 +171,6 @@ class ContextCompactionState:
     raw_messages: list[dict[str, Any]]
     accepted_messages: list[dict[str, Any]]
     raw_accepted_boundary: int
-    active_summary: str | None
     summary_transcript_builder: SummaryTranscriptBuilder
     consolidate_history: HistoryConsolidator
     consolidate_provider_compaction: ProviderCompactionConsolidator | None
@@ -207,11 +207,6 @@ class ContextCompactionState:
             raw_messages=messages,
             accepted_messages=deepcopy(messages[:accepted_history_boundary]),
             raw_accepted_boundary=accepted_history_boundary,
-            active_summary=(
-                transcript_input.session_summary["text"]
-                if transcript_input.session_summary is not None
-                else None
-            ),
             summary_transcript_builder=build_summary_transcript,
             consolidate_history=consolidate_history,
             consolidate_provider_compaction=consolidate_provider_compaction,
@@ -250,7 +245,6 @@ class ContextCompactionState:
             raw_messages=raw_messages,
             accepted_messages=deepcopy(raw_messages),
             raw_accepted_boundary=len(raw_messages),
-            active_summary=None,
             summary_transcript_builder=build_summary_transcript,
             consolidate_history=consolidate_history,
             consolidate_provider_compaction=consolidate_provider_compaction,
@@ -278,6 +272,7 @@ class ModelRequestState:
     config: ContextGovernanceConfig
     conversation: ProviderConversationStateController
     compaction: ContextCompactionState
+    checkpoint_summary: Callable[[SessionSummaryCheckpoint], Awaitable[None]] | None = None
     usage: LLMUsage | None = None
     request_is_resumed: bool = False
     messages: list[dict[str, Any]] | None = None
@@ -292,6 +287,12 @@ class ModelRequestState:
     response_input_ids: tuple[str, ...] = ()
     # Reported usage per runner round; recovery requests update the same slot.
     recent_round_usages: list[LLMUsage | None] = field(default_factory=list)
+
+    async def commit_summary(self, text: str, boundary: int) -> None:
+        summary = SessionSummaryCheckpoint(summary=text, transcript_boundary=boundary)
+        if self.checkpoint_summary is not None:
+            await shield_and_drain(self.checkpoint_summary(summary))
+        self.compaction.summary_checkpoint = summary
 
 
 class ContextGovernor:
@@ -597,15 +598,10 @@ class ContextGovernor:
         summary = await compaction.consolidate_provider_compaction(
             response.provider_compaction_state,
             await self.prepare_in_background(deepcopy, accepted_messages),
-            compaction.active_summary,
         )
         if not summary:
             return
-        compaction.active_summary = summary
-        compaction.summary_checkpoint = SessionSummaryCheckpoint(
-            summary=summary,
-            transcript_boundary=transcript_boundary,
-        )
+        await state.commit_summary(summary, transcript_boundary)
 
     async def _compact_request_history(
         self,
@@ -641,7 +637,7 @@ class ContextGovernor:
                 )
             summary = await compaction.consolidate_history(
                 await self.prepare_in_background(deepcopy, consolidation_prefix),
-                compaction.active_summary, prefix,
+                prefix,
             )
             if not summary:
                 raise ContextWindowExceededError(
@@ -651,7 +647,6 @@ class ContextGovernor:
                     source=_source,
                 )
 
-            compaction.active_summary = summary
             # Fresh user input defines the next task. Only ongoing work without
             # new user input needs a temporary instruction to resume after H is replaced.
             continuation = (
@@ -687,10 +682,7 @@ class ContextGovernor:
             # establish a new provider-owned state at the rewritten boundary.
             state.conversation.replace_transcript(compaction.raw_messages)
             state.usage = None
-            compaction.summary_checkpoint = SessionSummaryCheckpoint(
-                summary=summary,
-                transcript_boundary=compaction.raw_accepted_boundary,
-            )
+            await state.commit_summary(summary, compaction.raw_accepted_boundary)
         except (Exception, asyncio.CancelledError) as exc:
             await state.events.emit(
                 ContextCompactionEvent(
@@ -837,7 +829,7 @@ class ContextGovernor:
         result: Any,
     ) -> Any:
         result = ensure_nonempty_tool_result(tool_name, result)
-        if tool_name in TOOL_RESULT_OFFLOAD_EXEMPT_TOOLS:
+        if tool_name in TOOL_RESULT_OFFLOAD_EXEMPT_TOOLS or is_discovery_search(config.tools, tool_name):
             return result
 
         def persist_text(text: str, call_id: str) -> str:

@@ -11,11 +11,12 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Self, TypeGuard, cast
+from typing import Any, Literal, Self, cast
 from urllib.parse import urlsplit, urlunsplit
 from weakref import WeakSet
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 from websockets.asyncio.server import Server, ServerConnection, serve, unix_serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request as WsRequest
@@ -42,7 +43,6 @@ from nanobot.webui.http_utils import (
 )
 from nanobot.webui.inbound_commands import WebUICommandRouter
 from nanobot.webui.outbound_delivery import ChatAudience, WebUIAudience, WebUIOutboundDelivery
-from nanobot.webui.session_identity import is_valid_webui_chat_id
 from nanobot.webui.websocket_logging import websockets_server_logger
 
 # Plain HTTP WebUI routes also run through websockets.process_request.
@@ -124,14 +124,23 @@ class TrustedProxyAuthConfig(Base):
             try:
                 network = ipaddress.ip_network(value, strict=False)
             except ValueError as exc:
-                raise ValueError(f"invalid trusted proxy CIDR: {value!r}") from exc
+                raise PydanticCustomError(
+                    "trusted_peer_cidr_invalid",
+                    "trustedPeerCidrs entries must be valid IP or CIDR networks",
+                ) from exc
             if network.prefixlen == 0:
-                raise ValueError("universal trusted proxy CIDRs are not allowed")
+                raise PydanticCustomError(
+                    "trusted_peer_cidr_universal",
+                    "Universal trustedPeerCidrs entries are not allowed",
+                )
             if isinstance(network, ipaddress.IPv6Network):
                 mapped_start = ipaddress.IPv6Address("::ffff:0:0")
                 mapped_end = ipaddress.IPv6Address("::ffff:ffff:ffff")
                 if mapped_start in network and mapped_end in network:
-                    raise ValueError("trusted proxy CIDRs must not cover all IPv4-mapped addresses")
+                    raise PydanticCustomError(
+                        "trusted_peer_cidr_ipv4_mapped",
+                        "trustedPeerCidrs must not cover all IPv4-mapped addresses",
+                    )
             normalized.append(network.with_prefixlen)
         return normalized
 
@@ -140,11 +149,15 @@ class TrustedProxyAuthConfig(Base):
     def validate_assertion_header(cls, value: str) -> str:
         value = value.strip()
         if not value or any(char.isspace() or ord(char) < 0x21 for char in value):
-            raise ValueError("assertion_header must be a valid HTTP header name")
+            raise PydanticCustomError(
+                "assertion_header_invalid",
+                "assertionHeader must be a valid HTTP header name",
+            )
         if _is_routing_assertion_header(value):
-            raise ValueError(
-                "assertion_header must identify a proxy-generated authentication assertion, "
-                "not a routing or client metadata header"
+            raise PydanticCustomError(
+                "assertion_header_routing",
+                "assertionHeader must identify a proxy-generated authentication assertion, "
+                "not a routing or client metadata header",
             )
         return value
 
@@ -207,17 +220,23 @@ class WebSocketConfig(Base):
         if not value:
             return ""
         if "\x00" in value:
-            raise ValueError("unix_socket_path must not contain NUL bytes")
+            raise PydanticCustomError(
+                "unix_socket_path_nul",
+                "unixSocketPath must not contain NUL bytes",
+            )
         path = Path(value).expanduser()
         if not path.is_absolute():
-            raise ValueError("unix_socket_path must be an absolute path")
+            raise PydanticCustomError(
+                "unix_socket_path_relative",
+                "unixSocketPath must be an absolute path",
+            )
         return str(path)
 
     @field_validator("path")
     @classmethod
     def path_must_start_with_slash(cls, value: str) -> str:
         if not value.startswith("/"):
-            raise ValueError('path must start with "/"')
+            raise PydanticCustomError("ws_path_leading_slash", 'path must start with "/"')
         return _normalize_config_path(value)
 
     @field_validator("token_issue_path")
@@ -227,7 +246,10 @@ class WebSocketConfig(Base):
         if not value:
             return ""
         if not value.startswith("/"):
-            raise ValueError('token_issue_path must start with "/"')
+            raise PydanticCustomError(
+                "token_issue_path_leading_slash",
+                'tokenIssuePath must start with "/"',
+            )
         return _normalize_config_path(value)
 
     @field_validator("public_ws_url")
@@ -245,7 +267,10 @@ class WebSocketConfig(Base):
             or parsed.query
             or parsed.fragment
         ):
-            raise ValueError("public_ws_url must be an absolute ws:// or wss:// URL without credentials")
+            raise PydanticCustomError(
+                "public_ws_url_format",
+                "publicWsUrl must be an absolute ws:// or wss:// URL without credentials",
+            )
         return urlunsplit(
             (parsed.scheme, parsed.netloc, _normalize_config_path(parsed.path or "/"), "", "")
         )
@@ -253,7 +278,10 @@ class WebSocketConfig(Base):
     @model_validator(mode="after")
     def public_ws_url_matches_path(self) -> Self:
         if self.public_ws_url and urlsplit(self.public_ws_url).path != _normalize_config_path(self.path):
-            raise ValueError("public_ws_url path must match path")
+            raise PydanticCustomError(
+                "public_ws_url_matches_path",
+                "publicWsUrl path must match path",
+            )
         return self
 
     @model_validator(mode="after")
@@ -261,7 +289,10 @@ class WebSocketConfig(Base):
         if not self.token_issue_path:
             return self
         if _normalize_config_path(self.token_issue_path) == _normalize_config_path(self.path):
-            raise ValueError("token_issue_path must differ from path (the WebSocket upgrade path)")
+            raise PydanticCustomError(
+                "token_issue_path_differs_from_ws_path",
+                "tokenIssuePath must differ from path (the WebSocket upgrade path)",
+            )
         return self
 
     @model_validator(mode="after")
@@ -270,9 +301,12 @@ class WebSocketConfig(Base):
             return self
         if self.token.strip() or self.token_issue_secret.strip() or self.trusted_proxy_auth is not None:
             return self
-        raise ValueError(
-            "host is 0.0.0.0 (all interfaces) but neither token, token_issue_secret, "
-            "nor trusted_proxy_auth is set — set one to prevent unauthenticated access"
+        bind_host = "0.0.0.0" if self.host == "0.0.0.0" else "::"
+        raise PydanticCustomError(
+            "wildcard_host_requires_auth",
+            "host is {bind_host} (all interfaces) but neither token, tokenIssueSecret, "
+            "nor trustedProxyAuth is set — set one to prevent unauthenticated access",
+            {"bind_host": bind_host},
         )
 
 
@@ -294,10 +328,6 @@ def _parse_inbound_payload(raw: str) -> str | None:
             return None
         return None
     return text
-
-
-def _is_valid_chat_id(value: Any) -> TypeGuard[str]:  # pyright: ignore[reportUnusedFunction]
-    return is_valid_webui_chat_id(value)
 
 
 def _parse_envelope(raw: str) -> dict[str, Any] | None:
@@ -349,11 +379,13 @@ class WebSocketChannel(BaseChannel):
         bus: MessageBus,
         *,
         gateway: GatewayServices,
+        listener_socket: socket.socket | None = None,
     ):
         if isinstance(config, dict):
             config = WebSocketConfig.model_validate(config)
         super().__init__(config, bus)
         self.config: WebSocketConfig = config
+        self._listener_socket = listener_socket
         self._subs: dict[str, set[ServerConnection]] = {}
         # connection -> chat_ids it is subscribed to (O(1) cleanup on disconnect).
         self._conn_chats: dict[ServerConnection, set[str]] = {}
@@ -438,9 +470,12 @@ class WebSocketChannel(BaseChannel):
         is_dm: bool,
         require_existing_session: bool,
         session_generation: str | None,
+        session_key: str | None = None,
     ) -> None:
         await self._handle_message(
             sender_id=sender_id,
+            session_key=session_key,
+            assign_input_id=session_key is not None,
             chat_id=chat_id,
             content=content,
             media=media,
@@ -530,19 +565,6 @@ class WebSocketChannel(BaseChannel):
             connection,
             request,
             is_allowed=self.is_allowed,
-        )
-
-    def _authorize_websocket_handshake(
-        self,
-        connection: ServerConnection,
-        query: dict[str, list[str]],
-        headers: Any = None,
-    ) -> Any:
-        """Compatibility proxy for handshake tests and integrations."""
-        return self.gateway.endpoint.authorize_websocket_handshake(
-            connection,
-            query,
-            headers,
         )
 
 
@@ -642,7 +664,6 @@ class WebSocketChannel(BaseChannel):
             )
 
     async def start(self) -> None:
-        await self._outbound.initialize()
         self.gateway.http.remote_instances.resume()
         from nanobot.utils.logging_bridge import redirect_lib_logging
 
@@ -702,6 +723,7 @@ class WebSocketChannel(BaseChannel):
             failures = 0
             while not stop_event.is_set():
                 server: Server | None = None
+                listener: socket.socket | None = None
                 bridge = BinaryHTTPBridge(handle_binary)
                 was_serving = False
                 started_at = 0.0
@@ -726,10 +748,15 @@ class WebSocketChannel(BaseChannel):
                         with suppress(OSError):
                             path_obj.chmod(0o600)
                     else:
+                        # asyncio owns the handed-off socket. Keep the reservation
+                        # alive across supervised retries, not just the first serve.
+                        bind: dict[str, Any] = {"host": self.config.host, "port": self.config.port}
+                        if self._listener_socket is not None:
+                            listener = self._listener_socket.dup()
+                            bind = {"sock": listener}
                         server = await serve(
                             handler,
-                            self.config.host,
-                            self.config.port,
+                            **bind,
                             process_request=process_request,
                             process_response=process_response,
                             create_connection=bridge.connection_factory,
@@ -786,6 +813,8 @@ class WebSocketChannel(BaseChannel):
                     if server is not None:
                         await self._close_server(server, socket_path, bridge)
                     else:
+                        if listener is not None:
+                            listener.close()
                         await bridge.shutdown()
                     if self._server is server:
                         self._server = None
@@ -818,7 +847,6 @@ class WebSocketChannel(BaseChannel):
             client_id = client_id[:128]
 
         default_chat_id = str(uuid.uuid4())
-        from nanobot.webui.client_contract import gateway_identity
 
         try:
             await connection.send(
@@ -829,7 +857,7 @@ class WebSocketChannel(BaseChannel):
                         "client_id": client_id,
                         **({"upload": self._uploads.issue(connection)}
                            if self.is_allowed(client_id) else {}),
-                        **({"terminal": gateway_identity(self.gateway.tokens.instance_id)}
+                        **({"terminal": self.gateway.http.gateway_identity()}
                            if _query_first(query, "terminal_protocol") == "1" else {}),
                     },
                     ensure_ascii=False,

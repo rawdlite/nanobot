@@ -5,10 +5,11 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast
+from uuid import uuid4
 
 from loguru import logger
 
-from nanobot.bus.events import InboundMessage, OutboundMessage
+from nanobot.bus.events import INBOUND_META_INPUT_ID, InboundMessage, OutboundMessage
 from nanobot.bus.outbound_events import ProgressEvent, TurnFailureNotice
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.turn_notices import turn_failure_notice_text
@@ -62,7 +63,7 @@ class BaseChannel(ABC):
         self._running = False
 
     async def transcribe_audio(self, file_path: str | Path) -> str:
-        """Transcribe an audio file via Whisper (OpenAI or Groq). Returns empty string on failure."""
+        """Transcribe an audio file with the configured provider. Returns empty string on failure."""
         try:
             from nanobot.audio.transcription import (
                 resolve_transcription_config,
@@ -333,6 +334,36 @@ class BaseChannel(ABC):
     def _pairing_changed(self) -> None:
         self.bus.publish_nowait(PairingChanged())
 
+    async def _send_pairing_reply(self, sender_id: str, chat_id: str) -> None:
+        """Issue and deliver a DM pairing code for an unauthorized sender."""
+        try:
+            code = generate_code(self.name, str(sender_id), on_change=self._pairing_changed)
+        except OSError:
+            # Transient pairing-store I/O failure: skip the pairing
+            # reply for this message rather than crash the handler.
+            self.logger.warning(
+                "Pairing store unavailable; dropping DM from {}", sender_id
+            )
+            return
+        record_delivery(code, "sending", on_change=self._pairing_changed)
+        try:
+            await self.send(
+                OutboundMessage(
+                    channel=self.name,
+                    chat_id=str(chat_id),
+                    content=format_pairing_reply(code),
+                    metadata={PAIRING_CODE_META_KEY: code},
+                )
+            )
+        except Exception:
+            record_delivery(code, "failed", on_change=self._pairing_changed)
+            raise
+        record_delivery(code, "sent", on_change=self._pairing_changed)
+        self.logger.info(
+            "Sent pairing code {} to sender {} in chat {}",
+            code, sender_id, chat_id,
+        )
+
     async def _handle_message(
         self,
         sender_id: str,
@@ -345,6 +376,8 @@ class BaseChannel(ABC):
         authorization_id: str | None = None,
         require_existing_session: bool = False,
         session_generation: str | None = None,
+        *,
+        assign_input_id: bool = True,
     ) -> bool:
         """Handle a message after checking its authorization subject.
 
@@ -360,33 +393,7 @@ class BaseChannel(ABC):
         permission_id = authorization_id if authorization_id is not None else sender_id
         if not self.is_allowed(permission_id):
             if is_dm:
-                try:
-                    code = generate_code(self.name, str(sender_id), on_change=self._pairing_changed)
-                except OSError:
-                    # Transient pairing-store I/O failure: skip the pairing
-                    # reply for this message rather than crash the handler.
-                    self.logger.warning(
-                        "Pairing store unavailable; dropping DM from {}", sender_id
-                    )
-                    return False
-                record_delivery(code, "sending", on_change=self._pairing_changed)
-                try:
-                    await self.send(
-                        OutboundMessage(
-                            channel=self.name,
-                            chat_id=str(chat_id),
-                            content=format_pairing_reply(code),
-                            metadata={PAIRING_CODE_META_KEY: code},
-                        )
-                    )
-                except Exception:
-                    record_delivery(code, "failed", on_change=self._pairing_changed)
-                    raise
-                record_delivery(code, "sent", on_change=self._pairing_changed)
-                self.logger.info(
-                    "Sent pairing code {} to sender {} in chat {}",
-                    code, sender_id, chat_id,
-                )
+                await self._send_pairing_reply(sender_id, chat_id)
             else:
                 self.logger.warning(
                     "Access denied for sender {}. "
@@ -396,6 +403,8 @@ class BaseChannel(ABC):
             return False
 
         meta = metadata or {}
+        if assign_input_id:
+            meta = {**meta, INBOUND_META_INPUT_ID: f"input:{uuid4().hex}"}
         if self.supports_streaming:
             meta = {**meta, "_wants_stream": True}
 

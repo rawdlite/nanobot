@@ -42,7 +42,6 @@ from nanobot.session.state import SessionOperationQueueFullError
 from nanobot.webui.history import (
     MODEL_PROJECTED_INPUT,
     fact_from_record,
-    initialize_history,
     record_from_fact,
     turn_record_page,
 )
@@ -62,9 +61,6 @@ from nanobot.webui.transcript_replay import (
 )
 from nanobot.webui.transcript_replay import (
     TranscriptReplayStats as TranscriptReplayStats,
-)
-from nanobot.webui.transcript_replay import (
-    compact_legacy_records as compact_legacy_records,
 )
 from nanobot.webui.transcript_replay import (
     decode_transcript_cursor as decode_transcript_cursor,
@@ -114,7 +110,6 @@ _TURN_DISPLAY_EVENTS: frozenset[str] = frozenset({
     "model_request",
     "turn_end",
 })
-MAX_SESSION_MENTIONS = 8
 _SESSION_MENTION_NAME_RE = re.compile(r"^[\w-]+$")
 _SESSION_HANDLE_ID_RE = re.compile(r"^handle_[0-9a-f]{32}$")
 
@@ -307,11 +302,6 @@ class WebUITranscriptRecorder:
         self._log = log
         self._turn_sequences: dict[tuple[str, str], int] = {}
 
-    async def initialize(self) -> None:
-        sessions = self.sessions
-        if sessions is not None:
-            await initialize_history(sessions)
-
     def client_turn_metadata(self, value: Any) -> dict[str, str]:
         return {WEBUI_TURN_METADATA_KEY: normalize_webui_turn_id(value)}
 
@@ -441,7 +431,7 @@ def normalize_session_mentions_metadata(raw: object) -> list[dict[str, str]]:
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         return []
     normalized: list[dict[str, str]] = []
-    for raw_item in cast(Sequence[object], raw)[:MAX_SESSION_MENTIONS]:
+    for raw_item in cast(Sequence[object], raw):
         if not isinstance(raw_item, Mapping):
             continue
         item = cast(Mapping[str, object], raw_item)
@@ -831,14 +821,27 @@ def _needs_user_event_backfill(
 ) -> bool:
     # A request start identifies response targets, but is not persisted answer evidence.
     display_lines = [record for record in lines if record.get("event") != "model_request"]
+    present_inputs = {
+        input_id
+        for record in display_lines
+        if record.get("event") == "user"
+        and isinstance(input_id := record.get("input_id"), str)
+        and input_id
+    }
     referenced_inputs = {
         input_id
         for record in display_lines
         if isinstance(references := record.get("response_input_ids"), list)
         for input_id in cast(list[object], references)
-        if isinstance(input_id, str) and input_id
+        if isinstance(input_id, str) and input_id and input_id not in present_inputs
     }
-    return any(not history.has_input(input_id) for input_id in referenced_inputs) or legacy and any(
+    has_all_inputs = getattr(history, "has_all_inputs", None)
+    missing_referenced = (
+        (not has_all_inputs(referenced_inputs))
+        if has_all_inputs is not None
+        else any(not history.has_input(input_id) for input_id in referenced_inputs)
+    )
+    return missing_referenced or legacy and any(
         not any(record.get("event") == "user" or isinstance(record.get("response_input_ids"), list) for record in turn)
         and _transcript_turn_signature(turn)
         for turn in split_transcript_turns(display_lines)
@@ -1783,9 +1786,14 @@ def _prompt_view_snapshot(
         with _PROMPT_SNAPSHOT_LOCK:
             _PROMPT_SNAPSHOTS[cache_key] = view
             _PROMPT_SNAPSHOTS.move_to_end(cache_key)
-            while len(_PROMPT_SNAPSHOTS) > 8:
+            while len(_PROMPT_SNAPSHOTS) > 128:
                 _PROMPT_SNAPSHOTS.popitem(last=False)
     return view, revision
+
+
+def transcript_page_budget() -> tuple[int, int]:
+    """Return the active (max_records, max_bytes) budget for transcript page caching."""
+    return (_MAX_TRANSCRIPT_PAGE_RECORDS, _MAX_TRANSCRIPT_PAGE_BYTES)
 
 
 class PromptIndexResponse(TypedDict):

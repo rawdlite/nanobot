@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import html
+import contextvars
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -18,6 +18,7 @@ from nanobot.channels.registry import load_channel_plugin
 from nanobot.channels.validation import validate_channel_config
 from nanobot.pairing import approve_code, deny_code, list_pending
 from nanobot.pairing.events import PairingChanged
+from nanobot.utils.oauth_page import oauth_result_page
 from nanobot.webui import settings_capabilities as capability_domain
 from nanobot.webui import settings_contracts as contracts
 from nanobot.webui import settings_models as model_domain
@@ -25,6 +26,7 @@ from nanobot.webui import settings_system as system_domain
 from nanobot.webui.cli_apps_api import cli_apps_action, cli_apps_payload
 from nanobot.webui.http_utils import (
     case_insensitive_header,
+    combined_list_header,
     etag_matches,
     http_json_response,
 )
@@ -51,6 +53,7 @@ from nanobot.webui.settings_api import (
     logout_oauth_provider,
     migrate_model_configurations,
     model_api_resolution_payload,
+    provider_connection_test_payload,
     provider_models_payload,
     settings_payload,
     settings_usage_payload,
@@ -71,6 +74,7 @@ from nanobot.webui.settings_contracts import (
     SettingsRequest,
     SettingsRouteResult,
 )
+from nanobot.webui.settings_probe import probe_model_reply
 from nanobot.webui.settings_services import WebUISettingsServices
 from nanobot.webui.version_check import check_for_update
 
@@ -112,6 +116,8 @@ _SETTINGS_ROUTES = {
     "/api/settings/model-call-order/update": _SettingsRoute("models", "call-order-update", "settings.model_call_order.update"),
     "/api/settings/provider/update": _SettingsRoute("models", "provider-update", "settings.provider.update"),
     "/api/settings/provider/create": _SettingsRoute("models", "provider-create", "settings.provider.create"),
+    "/api/settings/provider/test": _SettingsRoute("models", "provider-test", "settings.provider.test"),
+    "/api/settings/model/probe": _SettingsRoute("probe", "model-probe", "settings.model.probe"),
     "/api/settings/provider-models": _SettingsRoute("models", "provider-models"),
     "/api/settings/model-api": _SettingsRoute("models", "model-api"),
     "/api/settings/provider/oauth-login": _SettingsRoute("models", "oauth-login", "settings.provider.oauth_login"),
@@ -168,6 +174,12 @@ _LOCAL_BROWSER_ACTIONS = frozenset({
     "update-channel", "version-check", "update-plan-create", "update-plan-read",
     "update-job-prepare", "update-job-settle", "update-job-execute", "update-job-retry",
 })
+
+
+_CURRENT_ACCEPT_ENCODING: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_CURRENT_ACCEPT_ENCODING",
+    default=None,
+)
 
 
 class WebUISettingsRouter:
@@ -240,8 +252,13 @@ class WebUISettingsRouter:
             return self._unauthorized()
         if path == "/api/settings/mcp-oauth/status":
             return await self._handle_mcp_oauth_status(request)
+        accept_encoding = combined_list_header(request.headers, "Accept-Encoding")
         if path == "/api/settings":
-            return await asyncio.to_thread(self._handle_settings)
+            token = _CURRENT_ACCEPT_ENCODING.set(accept_encoding)
+            try:
+                return await asyncio.to_thread(self._handle_settings)
+            finally:
+                _CURRENT_ACCEPT_ENCODING.reset(token)
         if path == "/api/settings/usage":
             return await asyncio.to_thread(self._handle_settings_usage, request)
 
@@ -251,7 +268,7 @@ class WebUISettingsRouter:
             local_browser=self._local_browser_for(route.action, connection, request.headers),
         )
         result = await self._dispatch_domain(route, domain_request)
-        response = self._render_result(result)
+        response = self._render_result(result, accept_encoding=accept_encoding)
         if route.action.startswith("update-") or route.action == "version-check":
             # A saved review is immutable, but its local validity and permission are not.
             response.headers["Cache-Control"] = "no-store"
@@ -320,6 +337,8 @@ class WebUISettingsRouter:
             result = await self._models.handle(action, domain_request, self._model_ops)
         elif domain == "capabilities":
             result = await self._capabilities.handle(action, domain_request, self._capability_ops)
+        elif domain == "probe":
+            result = await self._handle_probe(action, domain_request)
         else:
             result = await self._system.handle(
                 action, domain_request, self._system_ops,
@@ -352,10 +371,17 @@ class WebUISettingsRouter:
             restart_required_sections=sections,
         )
 
-    def _render_result(self, result: SettingsRouteResult) -> Response:
+    def _respond_json(self, payload: dict[str, Any], *, accept_encoding: str | None = None) -> Response:
+        if accept_encoding is not None and self._json_response is http_json_response:
+            return http_json_response(payload, accept_encoding=accept_encoding)
+        return self._json_response(payload)
+
+    def _render_result(
+        self, result: SettingsRouteResult, *, accept_encoding: str | None = None,
+    ) -> Response:
         if result.error is not None:
             return self._error_response(result.status, result.error)
-        return self._json_response(self._result_payload(result))
+        return self._respond_json(self._result_payload(result), accept_encoding=accept_encoding)
 
     def _result_payload(self, result: SettingsRouteResult) -> dict[str, Any]:
         assert result.payload is not None
@@ -378,15 +404,25 @@ class WebUISettingsRouter:
         return payload
 
     def _handle_settings(self) -> Response:
-        return self._json_response(
+        return self._respond_json(
             self._with_restart_state(
                 self.settings.read(
                     settings_payload,
                     surface=self._runtime_surface,
                     runtime_capability_overrides=self._runtime_capabilities,
                 )
-            )
+            ),
+            accept_encoding=_CURRENT_ACCEPT_ENCODING.get(),
         )
+
+    async def _handle_probe(
+        self, action: str, request: SettingsRequest,
+    ) -> SettingsRouteResult:
+        if action != "model-probe":
+            return SettingsRouteResult.failure(404, "unknown settings probe action")
+        config = await asyncio.to_thread(self.settings.config.load)
+        result = await probe_model_reply(config, dict(request.payload or {}))
+        return SettingsRouteResult.success(result)
 
     def _handle_settings_usage(self, request: WsRequest) -> Response:
         details = contracts.query_first(self._parse_query(request.path), "details")
@@ -418,6 +454,7 @@ class WebUISettingsRouter:
             update_call_order=update_model_call_order,
             update_provider=update_provider_settings,
             create_provider=create_provider_settings,
+            test_provider=provider_connection_test_payload,
             provider_models=provider_models_payload,
             model_api=model_api_resolution_payload,
             oauth_login=login_oauth_provider,
@@ -519,22 +556,6 @@ class WebUISettingsRouter:
                 "requires_restart": True,
                 "error": str(exc),
             }
-
-    def _save_channel_config_values(
-        self,
-        name: str,
-        raw_values: dict[str, Any],
-        instance_id: str = "default",
-    ) -> list[str]:
-        return self.settings.config.update(
-            lambda config: system_domain.save_channel_config_values(
-                config,
-                name,
-                raw_values,
-                instance_id,
-                load_channel_plugin=load_channel_plugin,
-            )
-        )
 
     async def _handle_mcp_oauth_start(self, headers: Any, query: MutationParams) -> MutationResult:
         if self._mcp_oauth_redirect_uri is None:
@@ -641,19 +662,7 @@ class WebUISettingsRouter:
         status: int = 200,
     ) -> Response:
         title = "Authorization received" if ok else "Connection failed"
-        safe_title = html.escape(title)
-        safe_message = html.escape(message)
-        close_script = "<script>setTimeout(() => window.close(), 700)</script>" if ok else ""
-        body = (
-            "<!doctype html><html><head><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            f"<title>{safe_title}</title><style>"
-            "body{font:16px system-ui;margin:0;min-height:100vh;display:grid;place-items:center;"
-            "background:#f7f7f6;color:#171717}.card{max-width:34rem;margin:2rem;padding:2rem;"
-            "border:1px solid #ddd;border-radius:16px;background:white}h1{font-size:1.35rem}"
-            "p{line-height:1.55;color:#555}</style></head><body><main class='card'>"
-            f"<h1>{safe_title}</h1><p>{safe_message}</p></main>{close_script}</body></html>"
-        ).encode("utf-8")
+        body = oauth_result_page(title, message, close_window=ok).encode("utf-8")
         return _http_response(
             body,
             status=status,

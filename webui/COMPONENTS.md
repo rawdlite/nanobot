@@ -31,6 +31,8 @@ Channel fixture fields, defaults, and requirements come from the Python channel 
 
 Bundled channel marks in `public/brand/channels/` use the SVG paths and brand colors from [Simple Icons v16.38.0](https://github.com/simple-icons/simple-icons/tree/16.38.0) ([CC0](https://github.com/simple-icons/simple-icons/blob/16.38.0/LICENSE.md); trademarks belong to their respective owners). Channel packages select a bundled mark or keep their built-in icon or initials. Channel branding does not fetch remote favicons; account avatars supplied by a connected service are separate.
 
+For channels without a brand mark, set `presentation.icon` to an icon from `src/icons/` or keep the initials. Feishu and its Lark alias share the bot icon. NapCat uses the plug icon for its OneBot bridge. MoChat keeps `MC`.
+
 ## Where components belong
 
 | Location | Ownership | Examples |
@@ -41,7 +43,7 @@ Bundled channel marks in `public/brand/channels/` use the SVG paths and brand co
 | `src/components/settings/shared/` | Reusable settings-specific compositions | Settings rows/groups, feature editors, provider controls |
 | `src/components/settings/` | Settings feature screens and their controllers | Models, capabilities, channels, automations |
 | `src/components/remote/` | Host selection and connection interfaces | Host switcher, pairing and remote connections |
-| `src/components/pairing/` | Chat-channel pairing requests, approval lifecycle, and code input | `ChannelPairing`, `PairingCodePopup` |
+| `src/components/pairing/` | Chat-channel pairing requests, approval lifecycle, and code input | `ChannelPairingProvider`, `PairingCodePopup` |
 | `src/components/workbench/` | Pane layout and its interaction model | `PaneWorkbench` |
 | `src/icons/` | Bespoke nanobot icon system (`16×16` and `24×24` SVGs and React components) | `index.tsx`, `factory.tsx`, `svg/*.svg` |
 | `src/components/icons/` | Stateful animated icon wrappers | `ThemeToggleIcon.tsx` |
@@ -83,6 +85,16 @@ The Composer shares `text-composer` between its textarea and mention overlay, wi
 - For reversible changes (names, membership in a list, preferences), show the user's choice in every affected view immediately. Reconcile it with the gateway in the background. On rejection, restore only that operation's change and retain the input for retry. Test with the request still pending, not only after a fast success.
 - For actions with external effects (execution, permissions, installation, connection), immediately show what is being requested; show the result only once confirmed. Keep confirmation and undo boundaries for destructive changes.
 - Keep agent execution, sessions, tools, memory, and security policy in the Python gateway. UI components receive display data and caller-owned actions.
+
+### Feedback surfaces
+
+Choose one shared feedback surface for each scenario; do not add custom inline alert banners or floating status bars in feature components:
+
+| Scenario | Canonical component | Notes |
+| --- | --- | --- |
+| Blocked action, disconnection, failure, or recoverable error | `useToast`, `useToastAttempt`, or `PersistentToast` (`src/components/ui/toast.tsx`) | Put commands or extended diagnostics in the `details` popover and recovery or navigation in `action`. |
+| Single-field form validation | Inline `<p role="alert" className="text-destructive">` | Render directly adjacent to the input control and link it via `aria-describedby`. |
+| Multi-step guidance or static help | `Dialog` (`src/components/ui/dialog.tsx`) | Keep copy concise per [`.agent/copywriting.md`](../.agent/copywriting.md). |
 
 For example, a caller controls a shared switch:
 

@@ -26,6 +26,8 @@ import type {
   NetworkSafetySettingsUpdate,
   PairingPayload,
   PromptIndex,
+  ProviderConnectionTestPayload,
+  ProviderConnectionTestRequest,
   ProviderCreationUpdate,
   ProviderModelsPayload,
   ProviderOAuthCompletionResult,
@@ -58,6 +60,8 @@ import type {
   WorkspaceScopePayload,
 } from "./types";
 import { fetchWithTimeout, RequestTimeoutError } from "./http";
+import { normalizeSessionHandle } from "./session-handle";
+import { isChannelChatAlias, isSessionKey } from "./session-identity";
 import { isSubagentTask } from "./subagent-tasks";
 
 const API_MUTATION_TIMEOUT_MS = 20_000;
@@ -184,23 +188,23 @@ function compactMcpValues(values: Record<string, unknown>): Record<string, unkno
   return payload;
 }
 
-function splitKey(key: string): { channel: string; chatId: string } {
-  const idx = key.indexOf(":");
-  if (idx === -1) return { channel: "", chatId: key };
-  return { channel: key.slice(0, idx), chatId: key.slice(idx + 1) };
-}
+export interface SearchMessageTarget { messageId: string; cursor?: string; generation?: string }
+export interface HistorySearchHit extends SearchMessageTarget { chatId: string; preview: string; cursor: string }
+export const HISTORY_SEARCH_LIMIT = 100;
 
-function normalizeSessionHandle(value: unknown): SessionHandle | null {
-  if (!value || typeof value !== "object") return null;
-  const handle = value as Partial<SessionHandle>;
-  const id = typeof handle.id === "string" ? handle.id.trim() : "";
-  const name = typeof handle.name === "string" ? handle.name.trim() : "";
-  if (
-    !/^handle_[a-f0-9]{32}$/i.test(id)
-    || !name
-    || !/^[\p{L}\p{N}_-]+$/u.test(name)
-  ) return null;
-  return { id, name };
+export async function searchSessionHistory(token: string, query: string, chatIds: string[], signal: AbortSignal) {
+  const matches: HistorySearchHit[] = [];
+  // WebUI IDs are at most 64 unescaped ASCII bytes. A full 4096-ID batch
+  // and a 256-character query fit within the gateway's 320 KiB body limit.
+  const batchSize = 4096;
+  for (let start = 0; start < chatIds.length && matches.length < HISTORY_SEARCH_LIMIT; start += batchSize) {
+    const page = await request<{ matches: HistorySearchHit[] }>("/api/session-search", token, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query, chatIds: chatIds.slice(start, start + batchSize) }), signal,
+    });
+    matches.push(...page.matches.slice(0, HISTORY_SEARCH_LIMIT - matches.length));
+  }
+  return { matches };
 }
 
 export async function fetchWorkbenchKeys(token: string): Promise<string[]> {
@@ -217,6 +221,9 @@ export async function listSessions(
 ): Promise<ChatSummary[]> {
   type Row = {
     key: string;
+    kind?: "channel";
+    channel_platform_enabled?: boolean;
+    chat_id?: string;
     created_at: string | null;
     updated_at: string | null;
     conversation_activity_ms?: number | null;
@@ -235,12 +242,20 @@ export async function listSessions(
     archived === undefined ? "/api/sessions" : `/api/sessions?archived=${archived}`,
     token,
   );
-  return body.sessions.map((s) => {
-    const handle = normalizeSessionHandle(s.handle);
-    return {
+  return body.sessions.flatMap((s): ChatSummary[] => {
+    if (typeof s.key !== "string" || !isSessionKey(s.key)) return [];
+    const separator = s.key.indexOf(":");
+    const channel = s.key.slice(0, separator);
+    const channelSession = s.kind === "channel";
+    if (channelSession ? channel === "websocket" : channel !== "websocket") return [];
+    const chatId = channelSession ? s.chat_id : s.key.slice(separator + 1);
+    if (!chatId || (channelSession && !isChannelChatAlias(chatId))) return [];
+    return [{
       key: s.key,
+      ...(channelSession ? { kind: "channel" as const, channelPlatformEnabled: s.channel_platform_enabled } : {}),
       archived: s.archived === true,
-      ...splitKey(s.key),
+      channel,
+      chatId,
       createdAt: s.created_at,
       updatedAt: s.updated_at,
       conversationActivityMs: s.conversation_activity_ms ?? null,
@@ -249,11 +264,11 @@ export async function listSessions(
       modelPreset: s.model_preset ?? null,
       modelOptions: s.model_options ?? { reasoning_effort: null, codex_fast_mode: null },
       runStartedAt: s.run_started_at ?? null,
-      recoveryState: s.recovery_state ?? null,
+      recoveryState: channelSession ? null : s.recovery_state ?? null,
       workspaceScope: s.workspace_scope ?? null,
-      projectLocked: s.project_locked ?? true,
-      handle,
-    };
+      projectLocked: channelSession || (s.project_locked ?? true),
+      handle: normalizeSessionHandle(s.handle, channelSession),
+    }];
   });
 }
 
@@ -908,6 +923,10 @@ export function fetchSettings(
   return read;
 }
 
+export function stopGatewayInstance(transport: WebUIMutationTransport): Promise<{ status: "stopping" }> {
+  return mutation(transport, "gateway.stop", {});
+}
+
 export async function fetchSettingsUsage(
   token: string,
   options: { details?: boolean; cached?: NonNullable<SettingsPayload["usage"]>; signal?: AbortSignal } = {},
@@ -1421,6 +1440,13 @@ export async function createProviderSettings(
   update: ProviderCreationUpdate,
 ): Promise<SettingsPayload> {
   return mutation<SettingsPayload>(transport, "settings.provider.create", { ...update });
+}
+
+export async function testProviderConnection(
+  transport: WebUIMutationTransport,
+  update: ProviderConnectionTestRequest,
+): Promise<ProviderConnectionTestPayload> {
+  return mutation<ProviderConnectionTestPayload>(transport, "settings.provider.test", { ...update });
 }
 
 export async function loginProviderOAuth(

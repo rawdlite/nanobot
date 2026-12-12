@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable
+from functools import cache
 from typing import Any, Protocol, cast
 
 from nanobot.cron.binding import binding_revision
 from nanobot.cron.session_turns import is_bound_cron_job
 from nanobot.cron.types import CronJob
+from nanobot.session.automation_spec import PendingAutomationLookup
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.manager import (
     message_preview_text,
@@ -15,6 +17,14 @@ from nanobot.triggers.local_types import LocalTrigger
 from nanobot.webui.session_identity import is_webui_session_key
 
 AutomationJob = CronJob | LocalTrigger
+
+
+def automation_session_key(job: AutomationJob) -> str | None:
+    if isinstance(job, LocalTrigger):
+        key, channel, chat_id = job.session_key, job.channel, job.chat_id
+    else:
+        key, channel, chat_id = job.payload.session_key, job.payload.origin_channel, job.payload.origin_chat_id
+    return key or (f"{channel}:{chat_id}" if channel and chat_id else None)
 
 
 class _CronServiceLike(Protocol):
@@ -29,6 +39,8 @@ class _CronServiceLike(Protocol):
 
 
 class _LocalTriggerStoreLike(Protocol):
+    def command_for(self, trigger_id: str) -> str: ...
+
     def list_triggers(self, *, include_disabled: bool = False) -> list[LocalTrigger]: ...
 
     def list_for_session(
@@ -74,7 +86,7 @@ def session_automations_payload(
     *,
     local_trigger_store: _LocalTriggerStoreLike | None = None,
     session_manager: _SessionManagerLike | None = None,
-    pending_job_ids: Collection[str] | None = None,
+    pending_automations_for_session: PendingAutomationLookup | None = None,
 ) -> dict[str, Any]:
     """Return user-created automation jobs attached to a WebUI session."""
     return {
@@ -84,7 +96,8 @@ def session_automations_payload(
                 session_key,
                 local_trigger_store=local_trigger_store,
             ),
-            pending_job_ids=pending_job_ids,
+            local_trigger_store=local_trigger_store,
+            pending_automations_for_session=pending_automations_for_session,
             include_details=True,
             session_manager=session_manager,
         )
@@ -114,7 +127,7 @@ def all_automations_payload(
     *,
     local_trigger_store: _LocalTriggerStoreLike | None = None,
     session_manager: _SessionManagerLike | None = None,
-    pending_job_ids: Collection[str] | None = None,
+    pending_automations_for_session: PendingAutomationLookup | None = None,
 ) -> dict[str, Any]:
     """Return all cron jobs visible to the WebUI automation manager."""
     jobs: list[AutomationJob] = []
@@ -125,7 +138,8 @@ def all_automations_payload(
     return {
         "jobs": serialize_automation_jobs(
             jobs,
-            pending_job_ids=pending_job_ids,
+            local_trigger_store=local_trigger_store,
+            pending_automations_for_session=pending_automations_for_session,
             include_details=True,
             session_manager=session_manager,
         )
@@ -135,36 +149,39 @@ def all_automations_payload(
 def serialize_automation_jobs(
     jobs: list[AutomationJob],
     *,
-    pending_job_ids: Collection[str] | None = None,
+    local_trigger_store: _LocalTriggerStoreLike | None = None,
+    pending_automations_for_session: PendingAutomationLookup | None = None,
     include_details: bool = False,
     session_manager: _SessionManagerLike | None = None,
 ) -> list[dict[str, Any]]:
-    return [
-        _serialize_job(
-            job,
-            pending=job.id in (pending_job_ids or ()),
-            include_details=include_details,
-            session_manager=session_manager,
-        )
-        for job in jobs
-    ]
+    # Share each session snapshot only within this response.
+    pending_for = cache(pending_automations_for_session) if pending_automations_for_session else None
+    rows: list[dict[str, Any]] = []
+    for job in jobs:
+        pending = False
+        if pending_for is not None and (key := automation_session_key(job)):
+            kind = "local_trigger" if isinstance(job, LocalTrigger) else "cron"
+            pending = (kind, job.id) in pending_for(key)
+        if isinstance(job, LocalTrigger):
+            command = None
+            if include_details:
+                if local_trigger_store is None:
+                    raise ValueError("Local trigger details require their store")
+                command = local_trigger_store.command_for(job.id)
+            rows.append(_serialize_trigger(job, command, pending=pending, session_manager=session_manager))
+        else:
+            rows.append(_serialize_cron_job(job, pending=pending, include_details=include_details,
+                                            session_manager=session_manager))
+    return rows
 
 
-def _serialize_job(
-    job: AutomationJob,
+def _serialize_cron_job(
+    job: CronJob,
     *,
-    pending: bool = False,
-    include_details: bool = False,
-    session_manager: _SessionManagerLike | None = None,
+    pending: bool,
+    include_details: bool,
+    session_manager: _SessionManagerLike | None,
 ) -> dict[str, Any]:
-    if isinstance(job, LocalTrigger):
-        return _serialize_trigger(
-            job,
-            pending=pending,
-            include_details=include_details,
-            session_manager=session_manager,
-        )
-
     payload: dict[str, Any] = {
         "id": job.id,
         "name": job.name,
@@ -218,12 +235,11 @@ def _serialize_job(
 
 def _serialize_trigger(
     trigger: LocalTrigger,
+    command: str | None,
     *,
-    pending: bool = False,
-    include_details: bool = False,
-    session_manager: _SessionManagerLike | None = None,
+    pending: bool,
+    session_manager: _SessionManagerLike | None,
 ) -> dict[str, Any]:
-    command = f'nanobot trigger {trigger.id} "message"'
     payload: dict[str, Any] = {
         "id": trigger.id,
         "name": trigger.name,
@@ -238,8 +254,7 @@ def _serialize_trigger(
         },
         "payload": {
             "kind": "local_trigger",
-            "message": trigger.last_message or command,
-            "command": command,
+            "message": trigger.last_message,
         },
         "state": {
             "next_run_at_ms": None,
@@ -247,9 +262,10 @@ def _serialize_trigger(
             "pending": pending,
         },
     }
-    if not include_details:
+    if command is None:
         return payload
 
+    payload["payload"]["command"] = command
     payload["protected"] = False
     payload["delete_after_run"] = False
     payload["created_at_ms"] = trigger.created_at_ms
@@ -293,10 +309,24 @@ def _origin_payload(
     title = ""
     preview = ""
     if session_manager is not None:
-        data = session_manager.read_session_file(session_key)
-        if isinstance(data, dict):
-            title = metadata_title(data.get("metadata"))
-            preview = _session_preview(data.get("messages"))
+        state: object = getattr(session_manager, "state", None)
+        store: object = getattr(state, "_store", None) if state is not None else None
+        raw_reader: object = getattr(store, "read_origin_summary", None)
+        if callable(raw_reader):
+            read_summary = cast(
+                Callable[[str], tuple[dict[str, Any], str] | None],
+                raw_reader,
+            )
+            summary = read_summary(session_key)
+            if summary is not None:
+                raw_metadata, raw_preview = summary
+                title = metadata_title(raw_metadata)
+                preview = raw_preview
+        else:
+            data = session_manager.read_session_file(session_key)
+            if isinstance(data, dict):
+                title = metadata_title(data.get("metadata"))
+                preview = _session_preview(data.get("messages"))
 
     return {
         "session_key": session_key,
