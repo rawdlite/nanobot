@@ -23,6 +23,7 @@ from nanobot.providers.base import (
     ToolCallRequest,
 )
 from nanobot.session.manager import Session
+from nanobot.utils.helpers import estimate_prompt_tokens_chain
 from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.utils.prompt_templates import render_template
 
@@ -235,6 +236,48 @@ class TestTurnTranscriptSummary:
         assert request[-1] == {"role": "user", "content": _ARCHIVE_PROMPT}
         assert {"role": "user", "content": "newest request"} in request
         assert not any("xxxx" in str(message.get("content")) for message in request)
+
+    async def test_reported_input_over_budget_trims_instead_of_failing(
+        self, consolidator, mock_provider, runtime,
+    ):
+        # The provider counted the accepted request wider than the local estimate does.
+        accepted = [
+            {"role": "system", "content": "stable system"},
+            {"role": "user", "content": "old request " + "x" * 780},
+            {"role": "assistant", "content": "old reply " + "y" * 780},
+            {"role": "user", "content": "newest request"},
+        ]
+        budget = runtime.context_window_tokens - runtime.generation.max_tokens
+        prompt_message = {"role": "user", "content": _ARCHIVE_PROMPT}
+        local_estimate, _ = estimate_prompt_tokens_chain(
+            mock_provider, runtime.model, [*accepted, prompt_message], [],
+        )
+        transcript_estimate, _ = estimate_prompt_tokens_chain(
+            mock_provider, runtime.model, accepted, [],
+        )
+        prompt_tokens = local_estimate - transcript_estimate
+        assert local_estimate <= budget  # the local estimate alone says it fits
+        # The provider reported the accepted request wider than the local estimate.
+        measured = transcript_estimate + 300
+        assert measured + prompt_tokens > budget
+        mock_provider.chat_stream_with_retry.return_value = LLMResponse(
+            content="trimmed after reported input",
+        )
+
+        result = await consolidator.summarize_transcript(
+            accepted,
+            MeasuredArchivePrefix(mock_provider, runtime.model, accepted, [], measured),
+            runtime=runtime,
+            session_key="test:reported-input",
+            tools=[],
+        )
+
+        assert result == "trimmed after reported input"
+        request = mock_provider.chat_stream_with_retry.await_args.kwargs["messages"]
+        assert request[-1]["content"] == _ARCHIVE_PROMPT
+        assert {"role": "user", "content": "newest request"} in request
+        # At least one accepted message was dropped instead of rejecting the archive.
+        assert len(request) <= len(accepted)
 
     async def test_native_compaction_prompt_and_tool_call_recovery(
         self, consolidator, mock_provider, runtime,

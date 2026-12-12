@@ -53,6 +53,35 @@ if TYPE_CHECKING:
     from nanobot.utils.llm_runtime import LLMRuntime
 
 
+def _measured_archive_input(
+    measured_prefix: MeasuredArchivePrefix | None,
+    history: list[dict[str, Any]],
+    prompt_message: dict[str, Any],
+    *,
+    runtime: LLMRuntime,
+    tools: list[dict[str, Any]],
+) -> tuple[int, str] | None:
+    """Size an archive request from the provider-reported input when it still applies.
+
+    A reported input is authoritative and larger than a local estimate, so an archive
+    request built on top of it has to be measured against it as well.
+    """
+    if (
+        measured_prefix is None
+        or measured_prefix.provider is not runtime.provider
+        or measured_prefix.model != runtime.model
+        or measured_prefix.tools != tools
+    ):
+        return None
+    prefix_messages = measured_prefix.messages
+    if history[: len(prefix_messages)] != prefix_messages:
+        return None
+    added, _ = estimate_prompt_tokens_chain(
+        runtime.provider, runtime.model, [*history[len(prefix_messages):], prompt_message], None,
+    )
+    return measured_prefix.input_tokens + added, "reported input plus archive delta"
+
+
 class MemoryStore:
     """File I/O for the memory journal, resident memory, and on-demand wiki."""
 
@@ -803,14 +832,11 @@ class MemoryArchiver:
                     state_estimated = resumed_state_tokens()
                     if state_estimated is not None:
                         return state_estimated, "resumed provider state plus archive delta"
-                if (
-                    measured_prefix is not None and measured_prefix.provider is runtime.provider
-                    and measured_prefix.model == runtime.model and measured_prefix.tools == call_tools
-                    and history[:len(measured_prefix.messages)] == measured_prefix.messages
-                ):
-                    delta = request_messages[len(measured_prefix.messages):]
-                    added, _ = estimate_prompt_tokens_chain(runtime.provider, runtime.model, delta, None)
-                    return measured_prefix.input_tokens + added, "reported input plus archive delta"
+                measured = _measured_archive_input(
+                    measured_prefix, history, prompt_message, runtime=runtime, tools=call_tools,
+                )
+                if measured is not None:
+                    return measured
                 return estimate_prompt_tokens_chain(runtime.provider, runtime.model, request_messages, call_tools)
 
             estimated, source = await asyncio.to_thread(count_archive_input)
@@ -1153,6 +1179,7 @@ class Consolidator:
                 session_key=session_key,
                 tools=tools,
                 input_token_budget=input_token_budget,
+                measured_prefix=measured_prefix,
             )
         summary = await self.archiver.archive(
             source_messages,
@@ -1178,6 +1205,7 @@ class Consolidator:
         session_key: str,
         tools: list[dict[str, Any]],
         input_token_budget: int,
+        measured_prefix: MeasuredArchivePrefix | None = None,
     ) -> list[dict[str, Any]]:
         """Trim the archive input so a stove-piped transcript can still be compacted.
 
@@ -1186,6 +1214,10 @@ class Consolidator:
         past that window used to fail every attempt (``ArchiveError``) and could never
         recover, because nothing was ever summarized. Keeping the newest turns that
         fit - the same replay rule ``archive_session`` uses - restores progress.
+
+        The fit test has to use the same yardstick as the archiver: when the provider
+        reported the accepted input, the request is wider than the local estimate
+        says, and trimming on the estimate alone would let the archiver reject it.
         """
         if input_token_budget <= 0 or not accepted_messages:
             return accepted_messages
@@ -1197,32 +1229,64 @@ class Consolidator:
                 archive_count=len(accepted_messages),
             ),
         }
-        estimated, _source = estimate_prompt_tokens_chain(
-            runtime.provider,
-            runtime.model,
-            [*accepted_messages, prompt_message],
-            tools,
+        reported_applies = (
+            measured_prefix is not None
+            and measured_prefix.provider is runtime.provider
+            and measured_prefix.model == runtime.model
+            and measured_prefix.tools == tools
         )
+
+        def estimate(candidate: list[dict[str, Any]]) -> tuple[int, str]:
+            measured = _measured_archive_input(
+                measured_prefix, candidate, prompt_message, runtime=runtime, tools=tools,
+            )
+            if measured is not None:
+                return measured
+            if not reported_applies:
+                return estimate_prompt_tokens_chain(
+                    runtime.provider, runtime.model, [*candidate, prompt_message], tools,
+                )
+            # Trimming moved past the reported prefix: keep its calibration and
+            # subtract only what the trim removed.
+            dropped = accepted_messages[: max(0, len(accepted_messages) - len(candidate))]
+            removed = 0
+            if dropped:
+                removed, _ = estimate_prompt_tokens_chain(
+                    runtime.provider, runtime.model, dropped, None,
+                )
+            added, _ = estimate_prompt_tokens_chain(
+                runtime.provider, runtime.model, [prompt_message], None,
+            )
+            return (
+                max(0, measured_prefix.input_tokens - removed) + added,
+                "reported input less trimmed messages",
+            )
+
+        estimated, _source = estimate(accepted_messages)
         if estimated <= input_token_budget:
             return accepted_messages
 
         transcript = Session(key=session_key, messages=[dict(m) for m in accepted_messages])
-        remaining = input_token_budget - self._ARCHIVE_PROMPT_RESERVE
+        # The trim budget is local; a reported input may count the same messages wider.
+        scale = 1.0
+        if reported_applies:
+            reported = measured_prefix.input_tokens
+            local_transcript, _ = estimate_prompt_tokens_chain(
+                runtime.provider, runtime.model, accepted_messages, None,
+            )
+            if reported > 0 and local_transcript > 0:
+                scale = min(1.0, local_transcript / reported)
+        remaining = int((input_token_budget - self._ARCHIVE_PROMPT_RESERVE) * scale)
         history: list[dict[str, Any]] = []
         for _attempt in range(self._ARCHIVE_FIT_ATTEMPTS):
             if remaining <= 0:
                 history = []
                 break
             history = transcript.get_text_history(max_tokens=remaining)
-            estimated, _source = estimate_prompt_tokens_chain(
-                runtime.provider,
-                runtime.model,
-                [*history, prompt_message],
-                tools,
-            )
+            estimated, _source = estimate(history)
             if estimated <= input_token_budget:
                 return history
-            remaining -= estimated - input_token_budget + self._SAFETY_BUFFER
+            remaining -= int((estimated - input_token_budget + self._SAFETY_BUFFER) * scale)
         logger.warning(
             "Archive input for {} exceeds the model window even after trimming to {} message(s)",
             session_key,
