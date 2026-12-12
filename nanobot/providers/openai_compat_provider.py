@@ -634,6 +634,14 @@ class OpenAICompatProvider(LLMProvider):
         if strip_reasoning:
             for msg in sanitized:
                 msg.pop("reasoning_content", None)
+        # ``name`` on a tool message is optional in the OpenAI shape and several
+        # upstream APIs reject it outright (google-interactions, OpenAI Responses
+        # and anthropic-messages all answer 400 "cannot preserve named
+        # conversation participants").  ``tool_call_id`` already correlates the
+        # result, so dropping the field keeps one transcript valid on every lane.
+        for msg in sanitized:
+            if msg.get("role") == "tool":
+                msg.pop("name", None)
         is_gemini = self._spec is not None and self._spec.name == "gemini"
         if is_gemini:
             sanitized = self._ensure_gemini_thought_signatures(sanitized)
