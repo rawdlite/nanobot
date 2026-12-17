@@ -52,14 +52,13 @@ async function loadFixture() {
       const { AppearanceFixture } = await import("./appearance-fixture");
       return <AppearanceFixture />;
     }
+    case "streaming-blur-in": {
+      const { StreamingBlurInFixture } = await import("./streaming-blur-in-fixture");
+      return <StreamingBlurInFixture parameters={parameters} />;
+    }
     case "loaded-session-search": {
       const { LoadedSessionSearchFixture } = await import("./loaded-session-search-fixture");
       return <LoadedSessionSearchFixture />;
-    }
-    case "subagent-dock": {
-      const { installSubagentDockApi, SubagentDockFixture } = await import("./subagent-dock-fixture");
-      installSubagentDockApi();
-      return <SubagentDockFixture parameters={parameters} />;
     }
     case "attachments": {
       const { AttachmentLayoutFixture } = await import("./attachment-layout-fixture");
@@ -168,7 +167,7 @@ async function loadFixture() {
         const { installHistoryBoundaryPreviewApi } = await import("./history-boundary-preview");
         installHistoryBoundaryPreviewApi(historyPreview);
       }
-      return withClient(<HistoryBoundaryFixture local={parameters.has("local")} navigate={parameters.has("navigate")} tasks={parameters.has("tasks")} />, ["webui.prompt-navigation.v1"]);
+      return withClient(<HistoryBoundaryFixture local={parameters.has("local")} navigate={parameters.has("navigate")} />, ["webui.prompt-navigation.v1"]);
     }
     case "diagrams": {
       const { DiagramFixture } = await import("./diagram-fixture");
@@ -223,6 +222,13 @@ async function loadFixture() {
     case "local-trigger": {
       const { LocalTriggerFixture } = await import("./local-trigger-fixture");
       return <LocalTriggerFixture />;
+    }
+    case "link-preview": {
+      const { LinkPreviewProvider } = await import("@/components/LinkPreview");
+      const { WebLink } = await import("@/components/WebLink");
+      return <LinkPreviewProvider token="fixture">
+        <WebLink href="https://example.org/notes" style={{ position: "fixed", left: 16, top: 208 }}>Release notes</WebLink>
+      </LinkPreviewProvider>;
     }
     case "history": {
       const { HistoryFixture } = await import("./history-fixture");

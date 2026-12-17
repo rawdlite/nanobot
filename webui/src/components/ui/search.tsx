@@ -19,7 +19,7 @@ export function IconSearchField({ inputRef, containerClassName, className, place
   const showClear = Boolean(onClear && props.value);
   const clearButtonClass = "icon-action pointer-events-auto relative inline-flex h-8 w-8 items-center justify-center rounded-full text-muted-foreground transition-[color,background-color,scale] duration-150 motion-reduce:transition-none hover:bg-muted/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:left-1/2 [@media(pointer:coarse)]:after:top-1/2 [@media(pointer:coarse)]:after:size-12 [@media(pointer:coarse)]:after:-translate-x-1/2 [@media(pointer:coarse)]:after:-translate-y-1/2 [@media(pointer:coarse)]:after:content-['']";
   return <div className={cn("relative min-w-0 flex-1", containerClassName)}>
-    <Search aria-hidden className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+    <Search aria-hidden className="pointer-events-none absolute start-3 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
     <SearchInput ref={inputRef} aria-label={placeholder} placeholder={placeholder} {...props} className={cn("ps-9", onClear && "pe-9", className)} />
     <div className="pointer-events-none absolute end-0.5 top-1/2 flex -translate-y-1/2 items-center">
       {motionAllowed ? (
@@ -110,10 +110,10 @@ export function DialogSearchRow({ inputRef, label, onClear, hasResults, placehol
 }) {
   const motionAllowed = useMotionAllowed();
   const hasValue = Boolean(props.value);
-  return <div className="session-search-input flex h-[52px] shrink-0 items-center gap-3 border-b border-border/45 px-4 dark:border-white/[0.07]">
-    <Search aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground/70" />
+  return <div className="session-search-input flex h-[52px] shrink-0 items-center gap-3 border-b border-border/45 px-4 focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/75 dark:border-white/[0.07]">
+    <Search aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
     <input {...props} ref={inputRef} aria-label={label} placeholder={placeholder}
-      className="touch-text-input h-full min-w-0 flex-1 bg-transparent text-reading text-foreground placeholder:text-foreground focus:[outline:0] forced-colors:focus-visible:[outline:auto]" />
+      className="touch-text-input h-full min-w-0 flex-1 bg-transparent text-reading text-foreground placeholder:text-foreground/70 placeholder:opacity-100 dark:placeholder:text-foreground/85 focus:[outline:0] forced-colors:focus-visible:[outline:auto]" />
     {motionAllowed ? (
       <AnimatePresence initial={false}>
         {hasValue ? (

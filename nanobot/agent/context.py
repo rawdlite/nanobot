@@ -20,19 +20,11 @@ from nanobot.runtime_context import (
     append_runtime_context,
 )
 from nanobot.security.workspace_access import WorkspaceScopeResolver
+from nanobot.session.image_attachments import image_source_block
 from nanobot.session.manager import Session
-from nanobot.session.summary import SessionSummary, is_empty_summary
-from nanobot.utils.helpers import detect_image_mime, load_bundled_template
+from nanobot.session.summary import RecoveredToolBatch, SessionSummary, is_empty_summary
+from nanobot.utils.helpers import detect_image_mime, load_bundled_template, message_content_blocks
 from nanobot.utils.prompt_templates import render_template
-
-
-def message_content_blocks(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return [] if value is None else [{"type": "text", "text": str(value)}]
-    return [
-        cast(dict[str, Any], item) if isinstance(item, dict) else {"type": "text", "text": str(item)}
-        for item in cast(list[Any], value)
-    ]
 
 
 def session_extra(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -72,6 +64,8 @@ class TranscriptInput:
     runtime_context_blocks: Sequence[RuntimeContextBlock] | None = None
     input_metadata: Mapping[str, Any] | None = None
     expand_explicit_skills: bool = True
+    recovered_batch: RecoveredToolBatch | None = None
+    history_positions: tuple[int, ...] = ()
 
     @property
     def message_count(self) -> int:
@@ -373,7 +367,7 @@ class ContextBuilder:
         media_blocks: list[dict[str, Any]] = []
         slots: list[tuple[str, bool]] = []
         has_references = "[Image #" in text
-        for path in image_paths or ():
+        for index, path in enumerate(image_paths or ()):
             p = Path(path)
             try:
                 raw = p.read_bytes() if p.is_file() else b""
@@ -382,16 +376,19 @@ class ContextBuilder:
             if not raw and not has_references:
                 continue
             mime = detect_image_mime(raw) or mimetypes.guess_type(path)[0]
-            if not mime or not mime.startswith("image/"):
+            if not mime or not mime.startswith("image/") or mime == "image/svg+xml":
                 continue
             if has_references:
                 slots.append((f"[Image #{len(slots) + 1}: {p.name}]", bool(raw)))
             if not raw:
                 continue
             b64 = base64.b64encode(raw).decode()
+            media_blocks.append(image_source_block(str(p)))
             media_blocks.append({
                 "type": "image_url",
                 "image_url": {"url": f"data:{mime};base64,{b64}"},
+                # A skipped file still occupies its original slot in the message's media list.
+                "_meta": {"media_index": index},
             })
 
         # A borrowed file can disappear after inspection. Never let a later image silently take its number.

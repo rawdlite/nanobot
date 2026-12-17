@@ -120,8 +120,17 @@ describe("ThreadMessages", () => {
     const action = await screen.findByRole("button", { name: "Ask about selection" });
     fireEvent.click(action);
 
-    await waitFor(() => expect(onQuoteSelection).toHaveBeenCalledWith("selected answer"));
+    expect(onQuoteSelection).toHaveBeenCalledWith("selected answer", { unit: "a1", start: 4, end: 19 }, true);
     expect(removeAllRanges).toHaveBeenCalled();
+
+    // Pointer drag selections wait until pointerup before showing the floating quote capsule.
+    fireEvent.pointerDown(screen.getByText("The selected answer excerpt"), { button: 0, pointerType: "mouse" });
+    document.dispatchEvent(new Event("selectionchange"));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    expect(screen.queryByRole("button", { name: "Ask about selection" })).not.toBeInTheDocument();
+
+    fireEvent.pointerUp(window, { button: 0, pointerType: "mouse" });
+    expect(await screen.findByRole("button", { name: "Ask about selection" })).toBeInTheDocument();
   });
 
   it("preserves mounted markdown trees across completion, next prompt, and late tool activity", async () => {
@@ -232,7 +241,7 @@ describe("ThreadMessages", () => {
     }
   });
 
-  it("keeps tail answers mounted on new turns and recycles historical content via intersection batches", () => {
+  it("keeps tail answers mounted on new turns and recycles historical content via intersection batches", async () => {
     {
       const completed: UIMessage[] = [
         { id: "u1", role: "user", content: "question", createdAt: 1 },
@@ -285,6 +294,57 @@ describe("ThreadMessages", () => {
       expect(screen.getByText("historical answer")).toBeVisible();
       expect(unit.style.height).toBe("");
       expect(view.container).toHaveTextContent("old question");
+    }
+
+    resetScenario();
+
+    {
+      let notifyIntersection: (entries: Array<{ isIntersecting: boolean }>) => void = () => {};
+      const resizeCallbacks: Array<ResizeObserverCallback> = [];
+      vi.stubGlobal("IntersectionObserver", class {
+        constructor(callback: typeof notifyIntersection) { notifyIntersection = callback; }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      });
+      vi.stubGlobal("ResizeObserver", class {
+        constructor(callback: ResizeObserverCallback) { resizeCallbacks.push(callback); }
+        observe() {}
+        disconnect() {}
+      });
+      const rootStyle = document.documentElement.style;
+      const previousSize = rootStyle.getPropertyValue("--text-reading-size");
+      rootStyle.setProperty("--text-reading-size", "16px");
+      try {
+        const view = render(<ThreadMessages messages={[
+          { id: "u1", role: "user", content: "old question", createdAt: 1 },
+          { id: "a1", role: "assistant", content: "historical answer", createdAt: 2 },
+          { id: "u2", role: "user", content: "latest question", createdAt: 3 },
+        ]} isStreaming={false} />);
+        const list = view.container.firstElementChild as HTMLElement;
+        const triggerResize = (width: number) => {
+          const entry = { target: list, contentRect: { width, height: 600 } } as unknown as ResizeObserverEntry;
+          for (const callback of resizeCallbacks) callback([entry], {} as ResizeObserver);
+        };
+        act(() => triggerResize(800));
+
+        const unit = screen.getByText("historical answer").closest<HTMLElement>("[data-thread-display-unit]")!;
+        vi.spyOn(unit, "getBoundingClientRect").mockReturnValue({ height: 240, width: 800 } as DOMRect);
+
+        act(() => notifyIntersection([{ isIntersecting: false }]));
+        expect(unit.style.height).toBe("240px");
+
+        act(() => triggerResize(400));
+        expect(unit.style.height).toBe("480px");
+
+        act(() => {
+          rootStyle.setProperty("--text-reading-size", "24px");
+        });
+        await waitFor(() => expect(unit.style.height).toBe("720px"));
+      } finally {
+        if (previousSize) rootStyle.setProperty("--text-reading-size", previousSize);
+        else rootStyle.removeProperty("--text-reading-size");
+      }
     }
   });
 
@@ -384,8 +444,7 @@ describe("ThreadMessages", () => {
       expect(units[1].type === "activity" ? units[1].startedAtMs : undefined).toBe(startedAt);
 
       render(<ThreadMessages messages={messages} isStreaming />);
-      expect(screen.getByText("Running command 3m 50s")).toBeInTheDocument();
-      expect(screen.queryByText("Running command 10s")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Running command/ })).toHaveTextContent("Running command 3m 50s");
     }
 
     resetScenario();
@@ -443,13 +502,13 @@ describe("ThreadMessages", () => {
           runStartedAt={startedAt / 1000}
         />,
       );
-      expect(screen.getByText("Searching web 3m 35s")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Searching web/ })).toHaveTextContent("Searching web 3m 35s");
       expect(screen.queryByText("Worked 1s")).not.toBeInTheDocument();
-      expect(screen.queryByText("Thinking 3m 35s")).not.toBeInTheDocument();
+      expect(screen.queryByRole("status", { name: "Thinking 3m 35s" })).not.toBeInTheDocument();
     }
   });
 
-  it("keeps live turn progress for empty answer frames, automation turns, and subagent creates", () => {
+  it("keeps live turn progress for empty answer frames and automation turns", () => {
     {
       render(
         <ThreadMessages
@@ -490,34 +549,6 @@ describe("ThreadMessages", () => {
       ]} isStreaming activeTurnId="automation" runStartedAt={(now - 3_000) / 1000} />);
       expect(screen.getByRole("button", { name: "Searching web 3s" })).toHaveAttribute("aria-expanded", "false");
       expect(screen.getByTestId("latest-activity-wheel")).toBeInTheDocument();
-      expect(screen.queryByTestId("activity-reasoning-marker")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("trajectory-reasoning-row")).not.toBeInTheDocument();
-    }
-
-    resetScenario();
-
-    {
-      render(
-        <ThreadMessages
-          messages={[
-            { id: "user", role: "user", content: "check", turnId: "turn", createdAt: 1 },
-            { id: "empty", role: "assistant", content: "", isStreaming: true, turnId: "turn", createdAt: 2 },
-            {
-              id: "create",
-              role: "tool",
-              kind: "trace",
-              content: 'subagent({"action":"create"})',
-              traces: ['subagent({"action":"create"})'],
-              turnId: "turn",
-              createdAt: 3,
-              toolEvents: [{ call_id: "call-1", name: "subagent", phase: "end", arguments: { action: "create" } }],
-            },
-          ]}
-          isStreaming
-          activeTurnId="turn"
-        />,
-      );
-      expect(screen.getByRole("button", { name: /^Running subtask / })).toHaveAttribute("aria-expanded", "false");
       expect(screen.queryByTestId("activity-reasoning-marker")).not.toBeInTheDocument();
       expect(screen.queryByTestId("trajectory-reasoning-row")).not.toBeInTheDocument();
     }
@@ -1160,7 +1191,7 @@ describe("ThreadMessages", () => {
     }
   });
 
-  it("replays tool outcomes in trace order and renders subagent trajectory steps", async () => {
+  it("replays tool outcomes in trace order and renders command trajectory steps", async () => {
     {
       const cliArgs = { name: "github", args: ["repo", "view"] };
       const mcpArgs = { url: "https://example.com/" };
@@ -1195,9 +1226,7 @@ describe("ThreadMessages", () => {
           kind: "progress",
           text: "Tools",
           tool_events: [
-            { call_id: "create", name: "subagent", phase: "end", arguments: { action: "create" } },
-            { call_id: "failed", name: "subagent", phase: "error", arguments: { action: "create" }, error: "Creation failed" },
-            { call_id: "check", name: "subagent", phase: "end", arguments: { action: "check" } },
+            { call_id: "read", name: "read_file", phase: "end", arguments: { path: "README.md" } },
             { call_id: "exec", name: "exec", phase: "end", arguments: { command: "pwd" } },
           ],
         },
@@ -1206,9 +1235,7 @@ describe("ThreadMessages", () => {
       render(<ThreadMessages messages={messages} />);
       fireEvent.click(await screen.findByRole("button", { name: /^Worked/ }));
       const content = within(screen.getByTestId("agent-activity-content"));
-      expect(content.getByText("Subtask")).toBeVisible();
-      expect(content.getByText("Subtask failed")).toBeVisible();
-      expect(content.getByText("Subtask done")).toBeVisible();
+      expect(content.getByText("README.md")).toBeVisible();
       const command = content.getByText("pwd");
       expect(command.closest("[data-trajectory-command]")).toHaveTextContent(/^\$\s*pwd$/);
     }
@@ -1485,12 +1512,12 @@ describe("ThreadMessages", () => {
       const side = within(sideActions(answer));
       const time = side.getByRole("time");
       expect(time, `kind=${kind}`).toHaveAttribute("datetime", new Date(2).toISOString());
-      expect(time.nextElementSibling, `kind=${kind}`).toHaveTextContent(/^Triggered automatically$/);
+      expect(time.nextElementSibling, `kind=${kind}`).toHaveTextContent(/^trigger$/);
       resetScenario();
     }
   });
 
-  it("hides assistant actions for active turns across streaming, guidance, automation, and untagged fallbacks", () => {
+  it("allows copying finished replies but waits for turn end to offer a fork", () => {
     {
       const activeTurnId = "turn-2";
       const messages: UIMessage[] = [
@@ -1502,17 +1529,20 @@ describe("ThreadMessages", () => {
         { id: "a3", role: "assistant", content: "second answer slice", turnId: activeTurnId, createdAt: 6 },
       ];
       const props = { messages, onForkFromMessage: vi.fn() };
+      const streaming = [...messages.slice(0, -1), { ...messages.at(-1)!, isStreaming: true }];
       const { container, rerender } = render(
-        <ThreadMessages {...props} isStreaming activeTurnId={activeTurnId} />,
+        <ThreadMessages {...props} messages={streaming} isStreaming activeTurnId={activeTurnId} />,
       );
       const firstAnswer = screen.getByText("first answer slice").closest<HTMLElement>("[data-thread-display-unit]")!;
       const finalAnswer = screen.getByText("second answer slice").closest<HTMLElement>("[data-thread-display-unit]")!;
-      expect(firstAnswer.querySelector("[data-message-side-actions]")).not.toBeInTheDocument();
+      expect(within(firstAnswer).getByRole("button", { name: "Copy" })).toBeInTheDocument();
       expect(finalAnswer.querySelector("[data-message-side-actions]")).not.toBeInTheDocument();
-      expect(assistantActionCounts(container)).toEqual({ copy: 1, fork: 1 });
+      expect(assistantActionCounts(container)).toEqual({ copy: 2, fork: 1 });
+
+      rerender(<ThreadMessages {...props} isStreaming activeTurnId={activeTurnId} />);
+      expect(assistantActionCounts(container)).toEqual({ copy: 3, fork: 1 });
 
       rerender(<ThreadMessages {...props} isStreaming={false} activeTurnId={null} />);
-      expect(firstAnswer.querySelector("[data-message-side-actions]")).toBeInTheDocument();
       expect(assistantActionCounts(container)).toEqual({ copy: 3, fork: 2 });
     }
 
@@ -1526,7 +1556,7 @@ describe("ThreadMessages", () => {
             { id: "old-user", role: "user", content: "old question", turnId: "turn-old", createdAt: 1 },
             { id: "old", role: "assistant", content: "old answer", turnId: "turn-old", createdAt: 2 },
             { id: "active-user", role: "user", content: "new question", turnId: activeTurnId, createdAt: 3 },
-            { id: "live", role: "assistant", content: "live slice", createdAt: 4 },
+            { id: "live", role: "assistant", content: "live slice", isStreaming: true, createdAt: 4 },
             { id: "guide", role: "user", content: "focus", turnId: "turn-guide", createdAt: 5 },
             { id: "failed", role: "user", content: "retry", turnId: "turn-failed", deliveryStatus: "failed", createdAt: 6 },
           ]}
@@ -1552,7 +1582,7 @@ describe("ThreadMessages", () => {
           onForkFromMessage={vi.fn()}
         />,
       );
-      expect(assistantActionCounts(container)).toEqual({ copy: 1, fork: 0 });
+      expect(assistantActionCounts(container)).toEqual({ copy: 2, fork: 0 });
     }
 
     resetScenario();
@@ -1562,7 +1592,7 @@ describe("ThreadMessages", () => {
         <ThreadMessages
           messages={[
             { id: "user", role: "user", content: "question", createdAt: 1 },
-            { id: "live", role: "assistant", content: "live slice", createdAt: 2 },
+            { id: "live", role: "assistant", content: "live slice", isStreaming: true, createdAt: 2 },
           ]}
           isStreaming
           activeTurnId="turn-active"
@@ -1581,7 +1611,7 @@ describe("ThreadMessages", () => {
             { id: "old-user", role: "user", content: "old question", turnId: "old", createdAt: 1 },
             { id: "old", role: "assistant", content: "old answer", turnId: "old", createdAt: 2 },
             { id: "new-user", role: "user", content: "new question", turnId: "new", createdAt: 3 },
-            { id: "live", role: "assistant", content: "live slice", turnId: "new", createdAt: 4 },
+            { id: "live", role: "assistant", content: "live slice", turnId: "new", isStreaming: true, createdAt: 4 },
           ]}
           isStreaming
           activeTurnId={null}
@@ -1631,19 +1661,18 @@ describe("ThreadMessages", () => {
       render(<ThreadMessages messages={[
         { id: "original", role: "user", content: "original", createdAt: 1 },
         {
-          id: "created",
+          id: "read",
           role: "tool",
           kind: "trace",
-          content: 'subagent({"action":"create"})',
-          traces: ['subagent({"action":"create"})'],
+          content: 'read_file({"path":"notes.md"})',
+          traces: ['read_file({"path":"notes.md"})'],
           createdAt: 2,
-          toolEvents: [{ call_id: "call-1", name: "subagent", phase: "end", arguments: { action: "create" } }],
+          toolEvents: [{ call_id: "call-1", name: "read_file", phase: "end", arguments: { path: "notes.md" } }],
         },
         { id: "branch", role: "user", content: "branch prompt", createdAt: 3 },
       ]} forkBoundaryMessageCount={2} />);
       const divider = screen.getByText("Forked from history");
       expect(divider.compareDocumentPosition(screen.getByText("branch prompt")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(screen.queryByText(/subtask created/i)).not.toBeInTheDocument();
     }
 
     resetScenario();

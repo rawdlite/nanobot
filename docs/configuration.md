@@ -47,7 +47,7 @@ This page is the complete configuration reference. For task-oriented setup, use 
 | Add MCP servers | [MCP](#mcp-model-context-protocol) |
 | Review shell, workspace, and SSRF controls | [Security](#security) |
 | Control access and pairing | [Pairing](#pairing) |
-| Tune gateway jobs, sessions, and tools | [Gateway Heartbeat](#gateway-heartbeat), [Auto Compact](#auto-compact), [Tool Hint Max Length](#tool-hint-max-length) |
+| Tune gateway behavior, sessions, and tools | [Gateway Restart](#gateway-restart), [Auto Compact](#auto-compact), [Tool Hint Max Length](#tool-hint-max-length) |
 
 ## Where a Setting Lives
 
@@ -221,7 +221,7 @@ These variables are process-level switches. Set them in the same terminal, servi
 |----------|---------|-------------|
 | `NANOBOT_MAX_CONCURRENT_REQUESTS` | Unlimited | Maximum concurrently running inbound agent requests. Set a positive integer to apply a cap; unset, `0`, or a negative value means unlimited. |
 | `NANOBOT_LLM_TIMEOUT_S` | Unused | Model calls use streaming idle timeouts instead of a fixed total duration. Use `NANOBOT_STREAM_IDLE_TIMEOUT_S` to control stalled requests. |
-| `NANOBOT_STREAM_IDLE_TIMEOUT_S` | `90` | Maximum idle wait, in seconds, for model streams, including internal tasks such as Dream, memory archiving, title generation, and Heartbeat evaluation. Each stream event renews the wait, including reasoning and tool-call deltas. Invalid or non-positive values are ignored; values above `3600` are clamped. |
+| `NANOBOT_STREAM_IDLE_TIMEOUT_S` | `300` for OpenAI Codex, `90` otherwise | Maximum idle wait, in seconds, for model streams, including internal tasks such as Dream, memory archiving, and title generation. Each stream event renews the wait, including reasoning and tool-call deltas. Invalid or non-positive values are ignored; values above `3600` are clamped. |
 | `NANOBOT_OPENAI_COMPAT_TIMEOUT_S` | `120` | HTTP request timeout, in seconds, for direct non-streaming OpenAI-compatible provider calls. Streaming calls use `NANOBOT_STREAM_IDLE_TIMEOUT_S`. Invalid or non-positive values are ignored. |
 | `NANOBOT_WORKSPACE_SANDBOX_ENFORCED` | unset | Marks that an external workspace sandbox is already enforced. Truthy values (`1`, `true`, `yes`, `on`, `enabled`) use `NANOBOT_WORKSPACE_SANDBOX_PROVIDER` as the label; any other non-false value is treated as the provider name. |
 | `NANOBOT_WORKSPACE_SANDBOX_PROVIDER` | `unknown` | Display label for the external workspace sandbox when `NANOBOT_WORKSPACE_SANDBOX_ENFORCED` is truthy, for example `macos_app_sandbox` or `bwrap`. |
@@ -297,20 +297,20 @@ A Base URL is the service address nanobot sends model requests to. Change it onl
 > [!TIP]
 > - **Voice transcription**: Choose Groq, OpenAI, OpenRouter, Xiaomi MiMo, StepFun, AssemblyAI, or SiliconFlow in **Settings → Capabilities → Transcription**. Voice messages and WebUI microphone input share these settings; Groq is the runtime default. Configure the matching provider credential in **Settings → Models**.
 > - **MiniMax Coding Plan**: Exclusive discount links for the nanobot community: [Overseas](https://platform.minimax.io/subscribe/coding-plan?code=9txpdXw04g&source=link) · [Mainland China](https://platform.minimaxi.com/subscribe/token-plan?code=GILTJpMTqZ&source=link)
-> - **MiniMax (Mainland China)**: If your API key is from MiniMax's mainland China platform (minimaxi.com), open the minimax connection in **Settings → Models** and set its base URL to `https://api.minimaxi.com/v1`.
-> - **MiniMax thinking mode**: `providers.minimaxAnthropic` is the config block for `reasoningEffort` / thinking mode. MiniMax exposes that capability through its Anthropic-compatible endpoint, so nanobot keeps it as a separate provider instead of guessing MiniMax-specific thinking parameters on the generic OpenAI-compatible `minimax` endpoint. It uses the same `MINIMAX_API_KEY`. Default Anthropic-compatible base URL: `https://api.minimax.io/anthropic`; for mainland China use `https://api.minimaxi.com/anthropic`.
-> - **Kimi Coding Plan**: Use `providers.kimiCoding` with `provider: "kimi_coding"` for Kimi's dedicated Anthropic Messages API endpoint. The endpoint requires a Claude-compatible `User-Agent`; nanobot sends `claude-code/0.1.0` by default, and you can override it with `extraHeaders.User-Agent` if your account requires a different value.
-> - **VolcEngine / BytePlus Coding Plan**: Subscription endpoints are configured through dedicated providers `volcengineCodingPlan` or `byteplusCodingPlan`, separate from the pay-per-use `volcengine` / `byteplus` providers.
-> - **OpenCode Zen / Go**: `providers.opencode` (canonical Zen), the legacy-compatible `providers.opencodeZen`, and `providers.opencodeGo` use the same `OPENCODE_API_KEY`, but route to different OpenCode gateways. These providers default to OpenAI-compatible `chat/completions` for most models and also support OpenAI `responses` (with automatic Responses routing on `opencode_go` for models such as `muse-spark-1.2-contributor` and `muse-spark-1.3-contributor`, or via preset `api` selection), rather than Anthropic `messages` or other non-OpenAI endpoints.
+> - **MiniMax**: In **Settings → Models → Add provider**, choose **MiniMax** and select the region that issued your key. **Mainland China** uses `https://api.minimax.cn` and **Global** uses `https://api.minimax.io`. The form fills in the URL for the selected protocol. You can also enter a custom URL.
+> - **MiniMax protocols** use separate connections. Choose Anthropic Messages (`/anthropic`, `providers.minimaxAnthropic`) or OpenAI (`/v1`, `providers.minimax`). OpenAI supports Chat Completions and [Responses](https://platform.minimax.cn/docs/api-reference/responses-create). For `MiniMax-Internal-Model` on the mainland OpenAI endpoint, Auto selects Responses. Changing protocols while adding a connection keeps the selected region. Saved keys stay with their own connections.
+> - **Moonshot and Kimi Code** both offer mainland and global endpoints. For a platform key, use Moonshot (`api.moonshot.cn` or `api.moonshot.ai`). For a subscription key, use [Kimi Coding](https://www.kimi.com/help/kimi-code/membership-guide) with Anthropic Messages (`api.kimi.com/coding` or `api.kimi.ai/coding`).
+> - **VolcEngine and BytePlus** use separate subscription connections (`volcengineCodingPlan` and `byteplusCodingPlan`). Choose Coding Plan or Agent Plan for the matching plan key. Use `volcengine` or `byteplus` for metered API keys.
+> - **OpenCode Zen and Go** use separate [OpenAI-compatible endpoints](https://opencode.ai/docs/console/harnesses). Use a paid model or a model included in your Go subscription.
 > - **ShengSuanYun (胜算云)**: Select **ShengSuanYun Router** in **Settings → Models → Add provider** or in the Quick Start wizard (`nanobot onboard --wizard`). The built-in connection `providers.shengsuanyun` uses the [Router API URL](https://lean.shengsuanyun.com/apidocs/guides/quick-start). Use the full model ID, such as `deepseek/deepseek-v4-flash`. The default is Chat Completions; select Responses only for models that support it.
 >   An existing `shengsuanyun` connection with a custom API declaration, name, thinking style, alternate API URL, or an explicit URL without a key continues to use its custom settings. To add the built-in connection alongside it, rename the custom key and update its matching provider references and any model IDs prefixed with `shengsuanyun/`. Custom connections created through the WebUI already use distinct keys.
-> - **Zhipu Coding Plan**: If you're on Zhipu's coding plan, open the zhipu connection in **Settings → Models** and set its base URL to `https://open.bigmodel.cn/api/coding/paas/v4`.
-> - **Alibaba Cloud BaiLian**: The built-in `dashscope` provider already defaults to `https://dashscope.aliyuncs.com/compatible-mode/v1`; no endpoint override is needed for that service.
+> - **Zhipu AI** lists the standard and Coding Plan endpoints for both [mainland China](https://docs.bigmodel.cn/cn/coding-plan/quick-start) and [Z.AI](https://docs.z.ai/devpack/quick-start).
+> - **DashScope** offers Beijing, Singapore, Hong Kong and US (Virginia) for standard keys. Coding Plan and Token Plan have separate endpoints in Beijing and Singapore. Follow the plan’s restrictions on interactive use. For a workspace-specific URL, paste the full address from your [mainland](https://help.aliyun.com/zh/model-studio/base-url) or [international](https://www.alibabacloud.com/help/en/model-studio/base-url) console.
 > - **ModelScope**: The built-in `modelscope` provider already defaults to `https://api-inference.modelscope.cn/v1`; no endpoint override is needed for that service.
-> - **StepFun Step Plan**: If you're on StepFun's Step Plan subscription, open the stepfun connection in **Settings → Models** and set its base URL to `https://api.stepfun.ai/step_plan/v1`. Supported models include `step-3.5-flash`, `step-3.5-flash-2603`, and `step-router-v1`.
-> - **Step Fun (Mainland China)**: The built-in `stepfun` provider already defaults to `https://api.stepfun.com/v1`; no endpoint override is needed for that service.
-> - **Xiaomi MiMo thinking mode**: MiMo models (e.g. `mimo-v2.5-pro`) default to enabled thinking. In the preset's **Advanced options**, set reasoning effort to `none` to disable it, or `low` / `medium` / `high` to keep it on. Omitting the field preserves the provider's per-model default.
-> - **Xiaomi MiMo Token Plan**: If you're on MiMo's token plan, open the xiaomi_mimo connection in **Settings → Models** and set its base URL to `https://token-plan-sgp.xiaomimimo.com/v1`.
+> - **Step Fun** lists the standard API and Step Plan for [mainland China](https://platform.stepfun.com/docs/zh/step-plan/quick-start) and [global accounts](https://platform.stepfun.ai/docs/en/step-plan/quick-start).
+> - **SiliconFlow** uses `api.siliconflow.cn` for mainland keys and `api.siliconflow.com` for global keys. **Baidu Qianfan** has distinct standard and Coding Plan endpoints.
+> - **Xiaomi MiMo 2.6** enables thinking by default. Set reasoning effort to `none` to turn it off. The model controls its temperature while thinking.
+> - **Xiaomi MiMo** has a standard endpoint and [Token Plan clusters](https://mimo.mi.com/docs/en-US/tokenplan/Token%20Plan/subscription) in mainland China, Singapore and Europe. Match the endpoint to the plan key. Only use it for tools and tasks covered by that subscription.
 > - **Custom providers**: Besides the built-in `custom` provider, any extra key under `providers` can define its own endpoint. For example, `providers.companyProxy.apiBase` plus `modelPresets.primary.provider: "companyProxy"` creates a separate custom provider. Set `apiBase`; set `apiKey` only when the endpoint requires it. Declare accepted protocols with `providers.<name>.api`; custom connections can use Chat Completions, Responses, or Anthropic Messages. See [custom connection APIs](#custom-connection-apis).
 > - **Use proxy**: `providers.<name>.useProxy` opts that provider into the [shared network proxy](#shared-network-proxy). It is supported for OpenAI-compatible providers, Anthropic Messages, `openai_codex`, and `xai_grok`. Native `bedrock`, `azure_openai`, and `github_copilot` backends do not support this switch.
 
@@ -328,9 +328,9 @@ A Base URL is the service address nanobot sends model requests to. Change it onl
 | `huggingface` | LLM (Hugging Face Inference Providers) | [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) |
 | `skywork` | LLM (Skywork / APIFree API gateway) | [apifree.ai](https://www.apifree.ai) |
 | `volcengine` | LLM (VolcEngine, pay-per-use) | [Coding Plan](https://www.volcengine.com/activity/codingplan?utm_campaign=nanobot&utm_content=nanobot&utm_medium=devrel&utm_source=OWO&utm_term=nanobot) · [volcengine.com](https://www.volcengine.com) |
-| `volcengine_coding_plan` | LLM (VolcEngine Coding Plan subscription endpoint) | [volcengine.com](https://www.volcengine.com/activity/codingplan?utm_campaign=nanobot&utm_content=nanobot&utm_medium=devrel&utm_source=OWO&utm_term=nanobot) |
+| `volcengine_coding_plan` | LLM (VolcEngine Coding Plan and Agent Plan) | [volcengine.com](https://www.volcengine.com/activity/codingplan?utm_campaign=nanobot&utm_content=nanobot&utm_medium=devrel&utm_source=OWO&utm_term=nanobot) |
 | `byteplus` | LLM (VolcEngine international, pay-per-use) | [Coding Plan](https://www.byteplus.com/en/activity/codingplan?utm_campaign=nanobot&utm_content=nanobot&utm_medium=devrel&utm_source=OWO&utm_term=nanobot) · [byteplus.com](https://www.byteplus.com) |
-| `byteplus_coding_plan` | LLM (BytePlus Coding Plan subscription endpoint) | [byteplus.com](https://www.byteplus.com/en/activity/codingplan?utm_campaign=nanobot&utm_content=nanobot&utm_medium=devrel&utm_source=OWO&utm_term=nanobot) |
+| `byteplus_coding_plan` | LLM (BytePlus Coding Plan and Agent Plan) | [byteplus.com](https://www.byteplus.com/en/activity/codingplan?utm_campaign=nanobot&utm_content=nanobot&utm_medium=devrel&utm_source=OWO&utm_term=nanobot) |
 | `anthropic` | LLM (Claude direct) | [console.anthropic.com](https://console.anthropic.com) |
 | `azure_openai` | LLM (Azure OpenAI) | [portal.azure.com](https://portal.azure.com) |
 | `bedrock` | LLM (AWS Bedrock Converse, Claude/Nova/Llama/etc.) | [aws.amazon.com/bedrock](https://aws.amazon.com/bedrock/) |
@@ -338,8 +338,8 @@ A Base URL is the service address nanobot sends model requests to. Change it onl
 | `assemblyai` | Voice transcription only | [assemblyai.com](https://www.assemblyai.com/) |
 | `deepseek` | LLM (DeepSeek direct) | [platform.deepseek.com](https://platform.deepseek.com) |
 | `groq` | LLM + Voice transcription (Whisper, default) | [console.groq.com](https://console.groq.com) |
-| `minimax` | LLM (MiniMax direct) | [platform.minimaxi.com](https://platform.minimaxi.com) |
-| `minimax_anthropic` | LLM (MiniMax Anthropic-compatible endpoint, thinking mode) | [platform.minimaxi.com](https://platform.minimaxi.com) |
+| `minimax` | LLM (MiniMax direct) | [Mainland China](https://platform.minimax.cn) · [Global](https://platform.minimax.io) |
+| `minimax_anthropic` | LLM (MiniMax Anthropic-compatible endpoint, thinking mode) | [Mainland China](https://platform.minimax.cn) · [Global](https://platform.minimax.io) |
 | `gemini` | LLM (Gemini direct) | [aistudio.google.com](https://aistudio.google.com) |
 | `aihubmix` | LLM (API gateway, access to all models) | [aihubmix.com](https://aihubmix.com) |
 | `siliconflow` | LLM (SiliconFlow/硅基流动) | [siliconflow.cn](https://siliconflow.cn) |
@@ -427,7 +427,7 @@ An explicit rejection of a native compaction field or input type disables that c
 <details>
 <summary><b>Azure OpenAI</b></summary>
 
-The `azure_openai` provider talks to your Azure OpenAI resource via the OpenAI **Responses API** (`/openai/v1/responses`). Model names map to **deployment names**, not OpenAI model IDs. Two authentication modes are supported.
+The `azure_openai` provider uses the **Responses API** (`/openai/v1/responses`). Set `apiBase` to the resource root or the full [Azure v1 base URL](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/responses?view=foundry-classic) ending in `/openai/v1/`. Use the **deployment name** for the model. Two authentication modes are supported.
 
 **Mode 1: Static API key** (simplest)
 
@@ -871,9 +871,9 @@ OpenCode Zen and OpenCode Go are available through nanobot's built-in OpenAI-com
 
 | Provider | Default API base | Model prefix accepted by nanobot |
 |----------|------------------|-----------------------------------|
-| `opencode` | `https://opencode.ai/zen/v1` | `opencode/<model-id>` |
-| `opencode_zen` | `https://opencode.ai/zen/v1` | `opencode/<model-id>` |
-| `opencode_go` | `https://opencode.ai/zen/go/v1` | `opencode-go/<model-id>` |
+| `opencode` | `https://opencode.ai/inference/openai/v1` | `opencode/<model-id>` |
+| `opencode_zen` | `https://opencode.ai/inference/openai/v1` | `opencode/<model-id>` |
+| `opencode_go` | `https://opencode.ai/inference/go/openai/v1` | `opencode-go/<model-id>` |
 
 OpenCode Zen:
 
@@ -942,7 +942,7 @@ LongCat is available through nanobot's built-in OpenAI-compatible provider flow.
   "modelPresets": {
     "longcat": {
       "provider": "longcat",
-      "model": "LongCat-2.0-Preview",
+      "model": "LongCat-2.5",
       "maxTokens": 8192,
       "contextWindowTokens": 1048576
     }
@@ -955,7 +955,7 @@ LongCat is available through nanobot's built-in OpenAI-compatible provider flow.
 }
 ```
 
-Current LongCat API docs list `LongCat-2.0-Preview` as the supported model. The older `LongCat-Flash-*` models were retired by LongCat on 2026-05-29.
+See the [LongCat guide](https://longcat.chat/platform/docs/chatbox) for the supported model ID.
 
 </details>
 
@@ -964,7 +964,7 @@ Current LongCat API docs list `LongCat-2.0-Preview` as the supported model. The 
 
 Xiaomi MiMo models are automatically detected by the `xiaomi_mimo` provider when the model name contains `mimo`. The default API base is `https://api.xiaomimimo.com/v1`.
 
-> **Token Plan**: If you're using MiMo's token plan, override `apiBase` with the dedicated endpoint:
+> This **MiMo Token Plan** example uses Singapore. Choose your subscription cluster in Settings before using a key.
 >
 > ```json
 > {
@@ -977,7 +977,7 @@ Xiaomi MiMo models are automatically detected by the `xiaomi_mimo` provider when
 >   "modelPresets": {
 >     "mimo": {
 >       "provider": "xiaomi_mimo",
->       "model": "xiaomi/mimo-v2.5-pro"
+>       "model": "mimo-v2.6-pro"
 >     }
 >   },
 >   "agents": {
@@ -995,7 +995,7 @@ Xiaomi MiMo models are automatically detected by the `xiaomi_mimo` provider when
 <details>
 <summary><b>StepFun Step Plan (subscription)</b></summary>
 
-Step Plan is StepFun's subscription-based service for high-frequency AI developers. If you're on a Step Plan subscription, override `apiBase` in the existing `stepfun` provider config to point to the dedicated Step Plan endpoint.
+The example below uses the global Step Plan endpoint. For a mainland Step Plan key, use `https://api.stepfun.com/step_plan/v1` instead.
 
 ```json
 {
@@ -1008,7 +1008,7 @@ Step Plan is StepFun's subscription-based service for high-frequency AI develope
   "modelPresets": {
     "stepfun": {
       "provider": "stepfun",
-      "model": "step-3.5-flash"
+      "model": "step-5"
     }
   },
   "agents": {
@@ -1019,7 +1019,7 @@ Step Plan is StepFun's subscription-based service for high-frequency AI develope
 }
 ```
 
-Supported models include `step-3.5-flash`, `step-3.5-flash-2603`, and `step-router-v1`.
+Check your Step Plan console for the model IDs available to your subscription.
 
 </details>
 
@@ -1611,8 +1611,6 @@ Use inline objects only when a fallback is not worth naming as a reusable preset
 
 Failover normally runs when the primary provider returns a fallbackable model/provider error before any answer text has been streamed. Stream-stall timeouts are the recovery exception: if the provider already emitted partial answer text and then stalls, nanobot closes the current stream segment and retries/fails over in a new segment. Typical fallback cases include timeouts, connection errors, 5xx server errors, 429 rate limits, overloads, authentication/permission failures such as invalid or expired credentials, and quota/balance exhaustion. It does not run for malformed requests, content filtering/refusals, or context-length/message-format errors.
 
-If fallback candidates use smaller `contextWindowTokens` values, nanobot builds context using the smallest window in the active chain so every candidate can receive the same prompt.
-
 ## Transcription Settings
 
 Open **Settings → Capabilities → Transcription**, enable it, select a provider and model, and set the language or recording limits under **Advanced options** when needed. Add missing provider credentials through **Settings → Models**. Save and follow any restart prompt.
@@ -1821,7 +1819,7 @@ Keep whitelist entries as narrow as possible, such as a single host CIDR (`192.1
 
 DingTalk attachments, QQ outbound attachments fetched from URLs, and Weixin CDN transfers require public addresses. Adding a private media server to `tools.ssrfWhitelist` does not enable it for these transfers. Use a publicly reachable media endpoint instead.
 
-Web access and HTTP/SSE MCP connections can opt into the [shared network proxy](#shared-network-proxy). With **Use proxy** off, their normal environment proxy settings and `NO_PROXY` still apply.
+Web access and HTTP/SSE MCP connections can opt into the [shared network proxy](#shared-network-proxy). With **Use proxy** on, `network.proxy` takes precedence over environment proxies. With it off, requests use `HTTP_PROXY` or `HTTPS_PROXY` for the target scheme and fall back to `ALL_PROXY` if unset. In either mode, web search, page reading and remote MCP connect directly to destinations listed in `NO_PROXY`. For example, `example.com` and `.example.com` cover the domain and its subdomains, `example.com:443` limits the exclusion to port 443, and `*` bypasses all proxies.
 
 Set the address in **Settings → Advanced → Shared proxy**, then enable **Use proxy** under **Settings → Capabilities → Web access → Configure → Advanced options**. This switch applies to web search and page reading; providers and MCP connections have their own switches. Your browser uses its own network settings. Follow any restart prompt. You can configure the proxy before enabling web access.
 
@@ -1835,7 +1833,7 @@ Set the address in **Settings → Advanced → Shared proxy**, then enable **Use
 > ```
 >
 > </details>
-> Web requests still enforce URL safety checks when using a proxy. Use only trusted proxies: the proxy controls final DNS resolution and outbound access. With **Use proxy** enabled and a shared proxy configured, `web_fetch` can read links that only the proxy can resolve. Configure the proxy to block destinations the agent should not reach, including private networks. The shared proxy takes precedence over environment proxy settings, including `NO_PROXY`.
+> `web_fetch` and remote MCP connections can use the selected proxy to resolve names that local DNS cannot resolve. Use only trusted proxies and configure them to block destinations the agent should not reach, including private networks.
 
 ### `tools.web`
 
@@ -2257,6 +2255,10 @@ The [MCP service presets](./mcp-presets.md) include hosted services with browser
 
 nanobot opens the server's authorization page and handles the callback through the gateway. The tools become available immediately when hot reload succeeds; otherwise the WebUI asks for a restart. OAuth tokens and dynamic client registration data are stored in the nanobot data directory under `auth/mcp.json`; they are not written to `config.json`. Removing the MCP server from Apps also removes its saved OAuth credentials. Normal gateway startup never opens a browser or registers a new OAuth client when credentials are missing—interactive authorization starts only after a user clicks **Connect**.
 
+For HTTP callbacks on `127.0.0.1` or `[::1]`, nanobot uses its [public client metadata document](https://nanobot.wiki/oauth/client-metadata.json) when the authorization server supports it. You don't need a public gateway. Other callbacks use dynamic client registration by default.
+
+If your provider requires a client metadata document for a custom callback, set `"oauthClientMetadataUrl": "https://example.com/oauth/client.json"` on that MCP server in `config.json`, then choose **Connect**. Use an HTTPS URL the authorization server can read. The document's `client_id` must equal that URL, and `redirect_uris` must include your WebUI callback (for example, `https://bot.example.com/auth/mcp/callback`). Servers without metadata document support still use dynamic registration.
+
 For a remotely accessed WebUI, HTTPS is recommended. Configure `channels.websocket.publicWsUrl` with the browser-facing `wss://` endpoint so nanobot can register the matching HTTPS callback and finish automatically. A loopback WebUI may use HTTP. When a remote WebUI is served over plain HTTP, nanobot instead registers a localhost callback and asks you to paste the complete callback URL from the browser address bar after authorization.
 
 > [!IMPORTANT]
@@ -2340,18 +2342,20 @@ For API keys, tokens, and other secrets, see [Environment Variables for Secrets]
 | `tools.exec.idleAction` | `"report"` | `"report"` reports inactivity without stopping the command; `"terminate"` stops it. |
 | `tools.exec.timeout` | alias | Legacy name for `maxRuntime`, not an inactivity timeout. Existing explicit values, including `0`, keep their hard-runtime meaning. Do not set both names. |
 | `tools.exec.pathPrepend` | `""` | Extra directories to prepend to `PATH` when running shell commands. Use this when configured tools should win executable lookup precedence, such as a Python virtual environment's `bin` or `Scripts` directory. |
-| `tools.exec.pathAppend` | `""` | Extra directories to append to `PATH` when running shell commands (e.g. `/usr/sbin` for `ufw`). |
+| `tools.exec.pathAppend` | `""` | Extra directories to search after the default directories, such as `/opt/tools/bin`. |
 | `tools.exec.sandboxRoBinds` | `[]` | Extra absolute paths to expose read-only inside the exec sandbox, such as `/home/user/.local/bin` or `/home/user/.cargo/bin` when those paths are also in `pathPrepend`/`pathAppend`. These roots are also accepted by the shell absolute-path guard only while a sandbox is active. Bind only directories whose contents are safe for agent commands to read; paths equal to or containing the active workspace are ignored so they cannot uncover its masked parent directory. |
 | `tools.exec.sandboxRwBinds` | `[]` | Extra absolute paths to expose read-write inside the exec sandbox, for trusted tool caches or scratch directories. Use sparingly: paths listed here are intentionally writable by shell commands inside the sandbox. Paths equal to or containing the active workspace are ignored. |
 | `tools.webuiAllowRemotePackageInstall` | `false` | When `false`, the WebUI can install missing optional packages only from a browser opened on the same machine as nanobot. Set to `true` only when a trusted remote admin is allowed to install Python packages into this nanobot environment. |
 | `tools.ssrfWhitelist` | `[]` | CIDR ranges exempted from the shared SSRF guard used by web fetches and HTTP/SSE MCP connections. Prefer exact host CIDRs such as `192.168.1.50/32`; broad ranges increase SSRF exposure. |
 | `channels.*.allowFrom` | omitted | For channels using the common sender allowlist, omit to require pairing, set `["*"]` to allow everyone, or list specific user IDs. Slack and Mattermost instead use `dm.policy` / `dm.allowFrom` for DMs and default to open DMs; review their group policy separately. See [Pairing](#pairing). |
 
+For non-login shell commands on Unix, nanobot gives the shell and its child processes the same default `PATH`: `/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin`. This replaces the shell's own fallback, which may search directories in a different order or include the working directory. Use `./tool` for a local executable or `pathPrepend` to select a specific installation. If `tools.exec.allowedEnvKeys` passes through the gateway's `PATH`, that value takes precedence.
+
 Workspace path checks run before a shell command starts. They do not control paths a program resolves later (for example, a Git worktree’s repository directory) or a symlink that changes after the check. Use the exec sandbox when shell processes need filesystem isolation. Neither the workspace setting nor the exec sandbox confines separately launched stdio MCP servers, including those supplied by plugins. Run only trusted servers or isolate them at the OS or container level.
 
 Each new user request includes the current project and file-access restriction in model-only context. This uses the same policy resolver as the tools, including restrictions from a configured exec sandbox. It does not grant access or change OS permissions. The context is stored with that request, not rewritten in earlier messages. New requests refresh it after a project switch or context compaction. It is hidden from the chat view. This adds a small amount of input text per user request. Tool continuations and transient retries reuse the stored context; they do not add another copy. Access-mode changes do not rewrite the system prompt, tool definitions, or previous messages. Changing the project or compacting history can change the prompt prefix. Cache hits still depend on the provider.
 
-To diagnose a path error, the agent can call `my(action="check", key="workspace_sandbox")`. This read-only result shows the current tool directory and workspace restriction, including the restriction from `tools.exec.sandbox`. The older `workspace` value is an agent-directory display; it does not select the current project or grant access. Check `exec_config` for the configured shell sandbox and extra binds. Those binds do not grant file-tool access or permit an external shell `working_dir`. OS file permissions still apply. The `workspace_sandbox.enforced` field reports external sandbox markers, not whether a configured shell sandbox has started successfully.
+To diagnose a path error, the agent can call `learn_about_runtime(key="workspace_sandbox")`. This read-only result shows the current tool directory and workspace restriction, including the restriction from `tools.exec.sandbox`. The older `workspace` value is an agent-directory display; it does not select the current project or grant access. Check `exec_config` for the configured shell sandbox and extra binds. Those binds do not grant file-tool access or permit an external shell `working_dir`. OS file permissions still apply. The `workspace_sandbox.enforced` field reports external sandbox markers, not whether a configured shell sandbox has started successfully.
 
 **Docker security**: The official Docker image runs as a non-root user (`nanobot`, UID 1000) with bubblewrap pre-installed. The default `docker-compose.yml` drops all Linux capabilities except the `CHOWN`, `SETGID`, and `SETUID` capabilities required by the root entrypoint to initialize bind-mount ownership and become UID 1000. It enables `no-new-privileges` so the final non-root process cannot regain those bootstrap capabilities, and keeps Docker's default AppArmor/seccomp profiles enabled. If you enable `"tools.exec.sandbox": "bwrap"` inside Docker, start Compose with `docker-compose.bwrap.yml` as an additional override so bubblewrap can create nested namespaces. The host must also allow unprivileged user namespaces; the override cannot bypass a host-level namespace restriction.
 
@@ -2375,7 +2379,7 @@ Configure these defaults under `tools.exec` in `config.json`, then restart the g
 }
 ```
 
-All durations are integer seconds. Snake-case configuration names (`max_runtime`, `max_runtime_limit`, `idle_timeout`, and `idle_action`) are also accepted; saved configuration uses camelCase. The command runtime control in Settings changes the hard-runtime default. Choose a preset, enter a custom duration in whole seconds up to `maxRuntimeLimit`, or select **No time limit**. Longer trusted defaults can be set in `config.json`; editing other settings preserves them. The agent can inspect the loaded defaults with `my(action="check", key="exec_config")`.
+All durations are integer seconds. Snake-case configuration names (`max_runtime`, `max_runtime_limit`, `idle_timeout`, and `idle_action`) are also accepted; saved configuration uses camelCase. The command runtime control in Settings changes the hard-runtime default. Choose a preset, enter a custom duration in whole seconds up to `maxRuntimeLimit`, or select **No time limit**. Longer trusted defaults can be set in `config.json`; editing other settings preserves them. The agent can inspect the loaded defaults with `learn_about_runtime(key="exec_config")`.
 
 The model may explicitly request a different hard runtime up to `maxRuntimeLimit`. This positive limit applies only to explicit tool-call arguments, not to the configured default. `maxRuntime` may exceed it or be `0` for unlimited runtime; changing `maxRuntime` does not change `maxRuntimeLimit`, which defaults to 86400 seconds. When the model omits the runtime argument, the command uses the trusted default. The model cannot explicitly request unlimited runtime. Set `idleTimeout` to `0` as well if a trusted command must run without either timing check.
 
@@ -2491,38 +2495,9 @@ nanobot agent -m "/pairing approve ABCD-EFGH"
 ```
 
 
-## Gateway Heartbeat
+## Gateway Restart
 
-The WebUI has no control for heartbeat registration or its interval. Configure these fields directly in `config.json` and restart the gateway.
-
-The gateway can run a protected heartbeat cron job that periodically checks `HEARTBEAT.md` in the active workspace. This is enabled by default when you run `nanobot gateway`.
-
-```json
-{
-  "gateway": {
-    "heartbeat": {
-      "enabled": true,
-      "intervalS": 1800
-    }
-  }
-}
-```
-
-If `HEARTBEAT.md` has tasks under `## Active Tasks`, the agent executes them and sends only useful/actionable results to the most recently active chat target. If the file has no active tasks, or the result is routine with nothing useful to report, the heartbeat is skipped silently.
-
-Use `HEARTBEAT.md` for recurring background checks that should not notify you on every run. For a scheduled task that normally sends its result back to the chat where it was created, use the `cron` tool.
-
-The heartbeat appears as `heartbeat` when you list cron jobs, but cannot be removed with the `cron` tool. To disable periodic checks, set `gateway.heartbeat.enabled` to `false` and restart the gateway.
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `gateway.heartbeat.enabled` | `true` | Register the built-in heartbeat cron job on gateway startup. |
-| `gateway.heartbeat.intervalS` | `1800` | Seconds between heartbeat checks. |
-| `gateway.restartMode` | `auto` | Restart strategy for `/restart`: `auto` uses `spawn` on Windows foreground runs and `exec` elsewhere. Use `exit` with Windows service wrappers such as WinSW or nssm so the service manager owns the restart. |
-
-### Custom heartbeat evaluator prompt
-
-To customize which heartbeat results trigger a notification, place your prompt at `<workspace>/prompts/evaluator.md`. Start from the bundled `evaluator.md` prompt and keep its instruction to call `evaluate_notification`; without that call, no notification is sent.
+`gateway.restartMode` defaults to `auto`. With this setting, `/restart` uses `spawn` on Windows foreground runs and `exec` elsewhere. Use `exit` with Windows service wrappers such as WinSW or nssm so the service manager owns the restart.
 
 
 ## Subagent Concurrency
@@ -2551,62 +2526,6 @@ The deprecated `agents.defaults.failOnToolError` field is silently ignored when 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `agents.defaults.maxConcurrentSubagents` | `4` | Maximum number of subagents that may run at the same time. Additional tasks wait for capacity. |
-
-
-## Subagent Profiles
-
-A profile fixes what one kind of subagent may do. Profiles are selected per task by name; without a profile a subagent keeps the default scope (every subagent-scope builtin tool, no MCP servers).
-
-<details>
-<summary>Manual configuration</summary>
-
-```json
-{
-  "agents": {
-    "defaults": {
-      "subagentProfiles": {
-        "assistant": {
-          "description": "Home Assistant and Kiwi work",
-          "tools": ["read_file", "grep", "find_files"],
-          "skills": ["kiwi-*"],
-          "mcpServers": ["home-assistant", "kiwi"],
-          "modelPreset": "fast",
-          "maxIterations": 20,
-          "systemSuffix": "Prefer entity_id over device_id and confirm the entity exists before acting."
-        },
-        "coder": {
-          "description": "Repository work",
-          "tools": ["read_file", "write_file", "apply_patch", "exec", "grep", "find_files"]
-        }
-      }
-    }
-  }
-}
-```
-
-</details>
-
-Once at least one profile exists, the `subagent` tool description lists their names and descriptions, so the model knows which one to request:
-
-```json
-{"action": "create", "task": "Lower the cellar humidity alert threshold", "profile": "assistant"}
-```
-
-The profile name is also reported in the task status. Requesting an unknown name fails the call with an error that lists the configured profiles.
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `agents.defaults.subagentProfiles.<name>.description` | `""` | Shown to the orchestrator next to the profile name. |
-| `...tools` | `[]` | Builtin tools the subagent keeps. Exact names or `fnmatch` patterns (`web_*`). Empty keeps every subagent-scope builtin. MCP tools are not affected by this list. |
-| `...skills` | `[]` | Skills listed in the subagent's system prompt. Exact names or `fnmatch` patterns (`kiwi-*`). Empty lists every skill. Globally disabled skills stay hidden either way. |
-| `...mcpServers` | `[]` | MCP servers whose tools the subagent may reach. Exact server names or `fnmatch` patterns (`kiwi*`). Empty keeps every MCP server out. |
-| `...modelPreset` | `null` | Model preset for the task. Empty inherits the parent turn's model. |
-| `...maxIterations` | `null` | Iteration cap for the task. Empty uses `agents.defaults.maxToolIterations`. |
-| `...systemSuffix` | `""` | Extra system-prompt text appended for this profile. |
-
-A profile never grants `subagent`, `cron`, or other core-only tools: the subagent scope is applied first, then the profile's allowlist. MCP tools stay behind `tool_search`/`call_tool`, so a profile naming three servers still costs two tool schemas rather than one per server tool. Skill scoping shapes the prompt only: a profile that names skills gets just those summaries, which keeps the subagent prompt small.
-
-Profiles are read when the agent starts; editing `subagentProfiles` takes effect after a gateway restart.
 
 
 ## Auto Compact

@@ -31,7 +31,6 @@ export interface ConfigEditorTheme {
   text: ColorInput
   muted: ColorInput
   faint: ColorInput
-  border: ColorInput
   accent: ColorInput
   success: ColorInput
   warning: ColorInput
@@ -66,6 +65,8 @@ export interface SetupContext {
   fromQuickStart: boolean
   returnPage: ConfigPage
 }
+
+export type ProviderTestNotice = { tone: "success" | "warning" | "error"; text: string }
 
 export interface ProviderDraft {
   displayName: string

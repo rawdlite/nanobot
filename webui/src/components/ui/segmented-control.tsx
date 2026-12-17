@@ -137,7 +137,7 @@ export function SegmentedControl<T extends string>({
       role={tabs ? "tablist" : radio ? "radiogroup" : ariaLabel ? "group" : undefined}
       aria-label={ariaLabel}
       className={cn(
-        "segmented-control relative isolate inline-flex min-h-8 max-w-full flex-nowrap items-center gap-1 rounded-full bg-muted/65 p-1 text-ui-label text-muted-foreground",
+        "segmented-control relative isolate inline-flex min-h-8 max-w-full flex-nowrap items-center gap-1 rounded-full p-1 text-ui-label text-muted-foreground",
         className,
       )}
     >
@@ -147,7 +147,7 @@ export function SegmentedControl<T extends string>({
           data-segmented-control-indicator
           data-animate={indicator.animate ? "true" : "false"}
           className={cn(
-            "segmented-control-indicator pointer-events-none absolute left-0 z-0 rounded-full bg-background shadow-[0_1px_2px_hsl(var(--foreground)/0.08)] ring-1 ring-inset ring-border/25",
+            "segmented-control-indicator pointer-events-none absolute left-0 z-0 rounded-full",
             indicatorClassName,
           )}
           style={{
@@ -179,7 +179,7 @@ export function SegmentedControl<T extends string>({
             onKeyDown={(event) => handleKeyDown(event, index)}
             className={cn(
               "relative z-[1] min-w-0 truncate whitespace-nowrap rounded-full px-3 py-1 text-muted-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              selected ? "text-foreground" : "hover:text-foreground",
+              selected ? "text-foreground" : "glass-item hover:text-foreground",
               itemClassName,
             )}
           >

@@ -108,7 +108,7 @@ Channels are discovered by scanning self-contained packages under `nanobot/chann
 - enabled chat channels;
 - the WebSocket channel when configured;
 - workspace-scoped cron service;
-- system jobs such as Dream and heartbeat;
+- the Dream system job when enabled;
 - the health endpoint on `gateway.port`.
 
 The packaged WebUI is served by the WebSocket channel, not the health endpoint:
@@ -143,7 +143,7 @@ Important files:
 | MCP tools | `nanobot/agent/tools/mcp.py` |
 | Cron | `nanobot/agent/tools/cron.py`, `nanobot/cron/` |
 | Image generation | `nanobot/agent/tools/image_generation.py` |
-| Runtime self-inspection | `nanobot/agent/tools/self.py` |
+| Runtime self-inspection | `nanobot/agent/tools/learn_about_runtime.py` |
 
 Tool behavior is part of the model contract. Keep user-visible tool names, schemas, and error messages stable unless a change is intentional.
 

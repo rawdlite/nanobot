@@ -57,7 +57,7 @@ export interface FileEditEvent {
   diff?: FileDiff
 }
 
-interface FileDiff {
+export interface FileDiff {
   format: "unified" | string
   context?: number
   truncated?: boolean
@@ -95,6 +95,13 @@ export type UserEditInput = {
   session_mentions?: readonly unknown[]
   provenance?: { session_message?: unknown }
   source?: unknown
+}
+
+export interface SidebarStatePayload {
+  schema_version?: number
+  pinned_keys?: string[]
+  title_overrides?: Record<string, string>
+  updated_at?: string | null
 }
 
 export type InboundEvent =
@@ -177,6 +184,8 @@ export type InboundEvent =
       scope?: string
       workspace_scope?: WorkspaceScopePayload
     }
+  | { event: "sessions_changed" }
+  | { event: "sidebar_state_updated"; state: SidebarStatePayload }
   | { event: "runtime_model_updated"; model_name: string; model_preset?: string | null }
   | {
       event: "turn_model_updated"
@@ -351,6 +360,12 @@ export interface SessionSummary {
   archived: boolean
 }
 
+export interface SessionCatalog {
+  sessions: SessionSummary[]
+  baseTitles: ReadonlyMap<string, string>
+  sidebarState: SidebarStatePayload | null
+}
+
 export interface ModelAPIConfig {
   supported_apis: string[]
   preferred_api: string
@@ -370,6 +385,8 @@ export interface SettingsProvider {
   apiKeyHint: string | null
   apiBase: string | null
   defaultApiBase: string | null
+  endpointChoices: Array<{ region: string; plan: string; apiBase: string; aliases: string[] }>
+  connectionTestSupported: boolean
   modelSelectable: boolean
   modelCatalog: string
   requestApis: string[]
@@ -494,6 +511,7 @@ export interface ProviderModelsResult {
 }
 
 export interface ProviderConnectionTestResult {
+  verification: string | null
   ok: boolean
   modelCount: number
   message: string | null

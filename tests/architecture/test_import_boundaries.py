@@ -80,7 +80,7 @@ def test_import_boundary_rules_reject_forbidden_dependencies() -> None:
         ("nanobot.session.sqlite_catalog", "session-storage"),
         ("nanobot.session.sqlite_archive", "session-storage"),
         ("nanobot.session.state", "session-storage"),
-        ("nanobot.cron.webui_metadata", "cron-services"),
+        ("nanobot.cron.bound_runner", "cron-services"),
         ("nanobot.triggers.local_runner", "trigger-services"),
         ("nanobot.utils.restart", "core-utilities"),
         ("nanobot.security.workspace_policy", "security-primitives"),
@@ -95,7 +95,7 @@ def test_import_boundary_rules_reject_forbidden_dependencies() -> None:
         ], module
 
     for module, rule in (
-        ("nanobot.cron.webui_metadata", "cron-services"),
+        ("nanobot.cron.bound_runner", "cron-services"),
         ("nanobot.triggers.local_runner", "trigger-services"),
         ("nanobot.utils.restart", "core-utilities"),
     ):
@@ -143,7 +143,6 @@ def test_allowed_runtime_and_configuration_dependencies() -> None:
         "from nanobot.agent.tools.cli_apps_config import CliAppsToolConfig\n"
         "from nanobot.agent.tools.filesystem_config import FileToolsConfig\n"
         "from nanobot.agent.tools.image_generation_config import ImageGenerationToolConfig\n"
-        "from nanobot.agent.tools.self_config import MyToolConfig\n"
         "from nanobot.agent.tools.shell_config import ExecToolConfig\n"
         "from nanobot.agent.tools.web_config import WebToolsConfig\n"
     )

@@ -259,6 +259,7 @@ async def test_gateway_image_and_pdf_attachments_and_batch_budget(monkeypatch, t
                 "Describe this image.", session_key="websocket:attachments",
                 channel="websocket", chat_id="attachments", media=[str(image)],
             )
+            image.unlink()  # A deleted source must not break previous_response_id continuation.
             second = await agent.process_direct(
                 "Summarize this PDF.", session_key="websocket:attachments",
                 channel="websocket", chat_id="attachments", media=[str(pdf)],
@@ -271,7 +272,7 @@ async def test_gateway_image_and_pdf_attachments_and_batch_budget(monkeypatch, t
             assert [b["image_url"] for b in content if b["type"] == "input_image"] == [f"data:image/png;base64,{png}"]
             texts = [b["text"] for b in content if b["type"] == "input_text"]
             assert "Describe this image." in texts
-            assert all(str(image) not in text for text in texts)
+            assert texts.count(f"[image: {image}]") == 1
             assert continued["previous_response_id"] == "resp_1"
             assert "input_image" not in json.dumps(continued["input"])
             assert f"[Attachment: {pdf}]" in continued["input"][0]["content"][0]["text"]
@@ -784,6 +785,41 @@ async def test_codex_websocket_errors_redaction_and_interrupted_stream(monkeypat
             assert result.error_should_retry is True, event["type"]
             assert "PRIVATE INPUT" not in result.content, event["type"]
             assert not server.http_requests, event["type"]
+
+
+@pytest.mark.parametrize("failure", ["idle", "websocket_connection_limit_reached"])
+async def test_optional_compaction_reconnects_after_first_event(monkeypatch, failure):
+    async with _open_codex_peer(monkeypatch) as (provider, server, _, mp):
+        mp.setattr(provider, "_CHAT_RETRY_DELAYS", (0,))
+        mp.setenv("NANOBOT_STREAM_IDLE_TIMEOUT_S", "0.2")
+        first = await provider.chat(_messages(), provider_context=_context())
+
+        async def respond(peer, body):
+            if len(server.requests) == 2:
+                await peer.socket.send_json({"type": "response.created", "response": {"id": "partial"}})
+                if failure != "idle":
+                    await peer.socket.send_json({
+                        "type": "error", "status": 400, "error": {"code": failure},
+                    })
+            elif body["input"][-1].get("type") == "compaction_trigger":
+                await _complete(peer, "compact", [{"type": "compaction", "encrypted_content": "short"}])
+            else:
+                await _complete(peer, "answer")
+
+        server.respond = respond
+        result = await provider.chat_stream_with_retry(
+            _messages("next"), max_tokens=1, provider_context=_context(first, context_window_tokens=16),
+        )
+        assert result.content == "answer"
+        assert result.provider_compaction_applied
+        _, (old, trigger), (new, retry), (_, generation) = server.requests
+        assert old is not new
+        assert trigger["input"] == [{"type": "compaction_trigger"}]
+        assert "previous_response_id" not in retry
+        assert retry["input"][-1] == {"type": "compaction_trigger"}
+        assert [item["content"][0]["text"] for item in retry["input"][:-1]] == ["hello", "answer"]
+        assert any(item.get("type") == "compaction" for item in generation["input"])
+        assert generation["input"][-1]["content"][0]["text"] == "next"
 
 
 async def test_codex_compaction_flows_and_capability_handling(monkeypatch):

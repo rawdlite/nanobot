@@ -18,8 +18,15 @@ from nanobot.command.builtin import cmd_compact, cmd_stop
 from nanobot.command.results import message_text
 from nanobot.command.router import CommandContext
 from nanobot.context_sources import PromptSourcesEvent
-from nanobot.providers.base import GenerationSettings, LLMResponse, ProviderConversationState
+from nanobot.providers.base import (
+    SYNTHETIC_USER_CONTENT,
+    GenerationSettings,
+    LLMResponse,
+    ProviderConversationState,
+    ToolCallRequest,
+)
 from nanobot.runtime_context import public_history_message
+from nanobot.sdk.clients import RuntimeClient
 from nanobot.session.history_visibility import is_hidden_history_message
 
 
@@ -235,6 +242,131 @@ async def test_compact_lifecycle_aliases_noop_and_shared_checkpoint(tmp_path) ->
         assert loop.sessions.get_or_create(key).get_history() == []
 
 
+@pytest.mark.parametrize("trigger", ["pressure", "manual", "idle", "sdk", "sdk_idle"])
+@pytest.mark.parametrize("adjacent", [False, True])
+async def test_same_archive_cut_and_replay_after_restart(tmp_path, trigger, adjacent):
+    key = "cli:prefix"
+    calls = [ToolCallRequest(i, "list_dir", {}).to_openai_tool_call() for i in ("a", "b")]
+    async with _make_loop(tmp_path) as loop:
+        session = loop.sessions.get_or_create(key)
+        session.add_message("user", "already archived")
+        session.commit_summary_checkpoint("first checkpoint")
+        session.add_message("user", "inspect")
+        session.add_message("user", "/status", _command=True)
+        if adjacent:
+            session.add_message("user", "second input")
+        session.add_message("assistant", "", tool_calls=calls)
+        for i in ("a", "b"):
+            session.add_message("tool", f"listing {i}", name="list_dir", tool_call_id=i)
+        session.updated_at = datetime.now() - timedelta(minutes=20)
+        loop.sessions.save(session)
+
+        def estimate(messages, _tools, _model):
+            too_long = "listing b" in str(messages) or "second input" in str(messages)
+            return (130_000 if "first checkpoint" in str(messages[0]) and too_long else 100), "test"
+
+        loop.provider.estimate_prompt_tokens.side_effect = estimate
+        if trigger == "idle":
+            loop.settings_store.update(session_ttl_minutes=15)
+            jobs = []
+            await loop.auto_compact.check_expired(jobs.append, loop.runtime_for_session)
+            assert len(jobs) == 1
+            await jobs[0]
+        elif trigger == "sdk":
+            await RuntimeClient(loop).compact_session(key)
+        elif trigger == "sdk_idle":
+            await RuntimeClient(loop).compact_idle_session(key)
+        else:
+            await loop.process_direct("/compact" if trigger == "manual" else "continue", session_key=key)
+        requests = loop.provider.chat_stream_with_retry.await_args_list
+        assert len(requests) == (2 if trigger == "pressure" else 1)
+        assert requests[0].kwargs["provider_context"].session_id == key
+        archive = requests[0].kwargs["messages"]
+        assert "first checkpoint" in archive[0]["content"]
+        assert [m["content"] for m in archive[1:-1]] == ["inspect"]
+        assert len(loop.context.memory.read_unprocessed_history(0)) == 1
+
+    async with _make_loop(tmp_path) as loop:
+        assert (await loop.sessions.state.get(key)).last_archived == 4
+        await loop.process_direct("follow up", session_key=key)
+        replay = loop.provider.chat_stream_with_retry.await_args.kwargs["messages"]
+        assert "Portable checkpoint." in replay[0]["content"]
+        assert replay[1] == {"role": "user", "content": "second input" if adjacent else SYNTHETIC_USER_CONTENT}
+        assert replay[2]["tool_calls"] == calls
+        assert [(m["tool_call_id"], m["content"]) for m in replay[3:5]] == [("a", "listing a"), ("b", "listing b")]
+
+
+@pytest.mark.parametrize("command", ["/compact", "continue"])
+async def test_compact_across_multiple_windows(tmp_path, command):
+    key = "cli:rolling"
+    async with _make_loop(tmp_path) as loop:
+        loop.set_runtime_context_window(32_768)
+        loop.provider.generation = GenerationSettings(max_tokens=8192)
+        session = loop.sessions.get_or_create(key)
+        session.add_message("user", "older context")
+        session.commit_summary_checkpoint("original checkpoint")
+        parts = [f"part {i}" for i in range(12)]
+        for i, part in enumerate(parts):
+            session.add_message("assistant" if i % 2 else "user", part)
+        loop.sessions.save(session)
+
+        def estimate(messages, *_):
+            overhead = 2313 if "original checkpoint" in messages[0]["content"] else 1000
+            return overhead + 11_000 * sum(m["content"] in parts for m in messages), "test"
+
+        loop.provider.estimate_prompt_tokens.side_effect = estimate
+        chat = loop.provider.chat_stream_with_retry
+        if command == "/compact":
+            chat.side_effect = [LLMResponse(content="partial"), LLMResponse(content=None, finish_reason="error")]
+            await loop.process_direct(command, session_key=key)
+            assert chat.await_count == 2
+            saved = await loop.sessions.state.get(key)
+            assert saved.metadata["_last_summary"]["text"] == "original checkpoint"
+            assert saved.last_archived == 1
+            assert loop.context.memory.read_unprocessed_history(0) == []
+            chat.reset_mock()
+
+        chat.side_effect = [LLMResponse(content=f"checkpoint {i}") for i in range(1, 6)] + [LLMResponse(content="done")]
+        await loop.process_direct(command, session_key=key)
+        requests = [call.kwargs["messages"] for call in chat.await_args_list]
+        assert len(requests) == (5 if command == "/compact" else 6)
+        for i, request in enumerate(requests[:5]):
+            if i:
+                assert f"checkpoint {i}" in request[0]["content"]
+            assert [m["content"] for m in request[1:-1]] == parts[2 * i:2 * i + 2]
+        assert [e["content"] for e in loop.context.memory.read_unprocessed_history(0)] == ["checkpoint 5"]
+
+    async with _make_loop(tmp_path) as loop:
+        await loop.process_direct("follow up", session_key=key)
+        replay = loop.provider.chat_stream_with_retry.await_args.kwargs["messages"]
+        assert "checkpoint 5" in replay[0]["content"]
+        assert [m["content"] for m in replay[1:3]] == parts[-2:]
+
+
+@pytest.mark.parametrize("command", ["/compact", "resume listings"])
+async def test_stored_and_live_tool_history_use_the_same_projection(tmp_path, command):
+    from nanobot.agent.context_governance import BACKFILL_CONTENT
+
+    async with _make_loop(tmp_path) as loop:
+        session = loop.sessions.get_or_create("cli:import")
+        calls = [ToolCallRequest(i, "list_dir", {}).to_openai_tool_call() for i in ("long", "missing")]
+        body = "entry\n" * 8_000
+        session.add_message("user", "inspect files")
+        session.add_message("assistant", "", tool_calls=calls)
+        session.add_message("tool", body, name="list_dir", tool_call_id="long")
+        session.add_message("assistant", "done")
+        loop.sessions.save(session)
+        loop.provider.estimate_prompt_tokens.side_effect = lambda m, *_: (
+            130_000 if "inspect files" in str(m) and "resume listings" in str(m[-1]) else 100, "test",
+        )
+        await loop.process_direct(command, session_key=session.key)
+        archive = loop.provider.chat_stream_with_retry.await_args_list[0].kwargs["messages"]
+        results = {m["tool_call_id"]: m["content"] for m in archive if m["role"] == "tool"}
+        assert 0 < len(results["long"]) <= loop.settings_store.current.max_tool_result_chars < len(body)
+        assert results["missing"] == BACKFILL_CONTENT
+        assert (await loop.sessions.state.get(session.key)).messages[2]["content"] == body
+
+
 @pytest.mark.asyncio
 async def test_compact_failure_recovery_and_checkpoint_resume(tmp_path) -> None:
     # Next message after failed compact uses normal budget
@@ -300,7 +432,6 @@ async def test_compact_failure_recovery_and_checkpoint_resume(tmp_path) -> None:
                 await loop.auto_compact._archive(key, runtime=loop.llm_runtime())
 
             loop.sessions.invalidate(key)
-            loop.auto_compact._summaries.clear()
             reloaded = loop.sessions.get_or_create(key)
             assert reloaded.metadata["_last_summary"]["text"] == summary
             assert reloaded.last_archived == 2

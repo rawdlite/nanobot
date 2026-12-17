@@ -45,6 +45,39 @@ describe("image presentation", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
+  it("opens 5th+ inline image reference without reopening in a loop on close and restores focus to the trigger", async () => {
+    const user = userEvent.setup();
+    render(
+      <MessageBubble
+        message={{
+          id: "overflow-ref",
+          role: "user",
+          content: "Please check [Image #5: 4.png] carefully",
+          createdAt: 1,
+          media: images.slice(0, 6).map((item) => ({ kind: "image" as const, ...item })),
+        }}
+      />,
+    );
+
+    const refButton = screen.getByRole("button", { name: "[Image #5: 4.png]" });
+    await user.click(refButton);
+
+    const dialog = screen.getByRole("dialog");
+    expect(screen.getByText("5 / 6")).toBeVisible();
+    expect(within(dialog).getByRole("img", { name: "4.png" })).toBeVisible();
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(refButton).toHaveFocus();
+
+    // Closing via the close button also stays closed and restores focus to the inline reference.
+    await user.click(refButton);
+    expect(screen.getByRole("dialog")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Close image preview" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(refButton).toHaveFocus();
+  });
+
   it("deduplicates rendered inline images while keeping code, link, namesake, and unrendered references intact", async () => {
     const user = userEvent.setup();
     const { container, rerender } = render(<MessageBubble message={{ ...message,
@@ -89,9 +122,10 @@ describe("image presentation", () => {
     expect(within(screen.getByRole("dialog")).getByRole("img", { name: "portrait.png" })).toBeVisible();
     cleanup();
 
-    render(<ImageGallery size="compact" images={[{ url: "/api/media/local/wrappedPayload==#nb-size=600x900", name: "portrait.png" }]} />);
+    render(<ImageGallery size="compact" images={[{ url: "/api/media/local/wrappedPayload==#nb-size=600x4800", name: "portrait.png" }]} />);
     const hintedOpen = screen.getByRole("button", { name: "View image: portrait.png" });
-    expect(Number.parseFloat(hintedOpen.style.width)).toBeCloseTo(320 * 2 / 3);
+    expect(hintedOpen.closest("[data-image-gallery]")).toHaveStyle({ width: "40px" });
+    expect(hintedOpen.style.width).toBe("40px");
     expect(hintedOpen.style.height).toBe("320px");
     const hintedImage = screen.getByRole("img");
     Object.defineProperties(hintedImage, { naturalWidth: { value: 120 }, naturalHeight: { value: 90 } });

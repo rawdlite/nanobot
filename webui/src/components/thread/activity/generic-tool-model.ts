@@ -17,6 +17,7 @@ interface ToolField {
     | "action"
     | "key"
     | "label"
+    | "task"
     | "name"
     | "channel"
     | "chat_id"
@@ -186,6 +187,7 @@ function safeFields(args: unknown): ToolField[] {
     "action",
     "key",
     "label",
+    "task",
     "name",
     "channel",
     "chat_id",
@@ -273,10 +275,8 @@ function activityLabel(
       return activityStatus(t, status, "managingSubtasks", "managedSubtasks", "manageSubtasksFailed");
     case "message":
       return activityStatus(t, status, "sendingMessage", "sentMessage", "sendMessageFailed");
-    case "my":
-      return action === "set" || action === "modify"
-        ? activityStatus(t, status, "updatingAgentSettings", "updatedAgentSettings", "updateAgentSettingsFailed")
-        : activityStatus(t, status, "checkingAgentSettings", "checkedAgentSettings", "checkAgentSettingsFailed");
+    case "learn_about_runtime":
+      return activityStatus(t, status, "inspectingRuntime", "inspectedRuntime", "inspectRuntimeFailed");
     case "cron":
       if (action === "add") return activityStatus(t, status, "schedulingAutomation", "scheduledAutomation", "scheduleAutomationFailed");
       if (action === "remove") return activityStatus(t, status, "removingAutomation", "removedAutomation", "removeAutomationFailed");
@@ -352,10 +352,10 @@ function activityDetail(items: GenericToolRunItem[], family: ToolFamily, name: s
   switch (name) {
     case "spawn":
     case "subagent":
-      return safeText(fieldValue(trace, "label"));
+      return safeText(fieldValue(trace, "label") || compactDetail(fieldValue(trace, "task")));
     case "message":
       return safeText(fieldValue(trace, "channel"));
-    case "my":
+    case "learn_about_runtime":
       return safeText(fieldValue(trace, "key"));
     case "cron":
       return safeText(fieldValue(trace, "name"));

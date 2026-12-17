@@ -9,7 +9,11 @@ import {
 } from "../../client"
 import { DARK, configEditorTheme } from "../../app/theme"
 import { ConfigEditor } from "./config-editor"
+import { buildCustomProviderRows, buildSetupConnectRows } from "./pages/models-providers"
 import type { ConfigEditorOptions } from "./types"
+
+// Deliberately vary the order to check that the picker follows the gateway.
+const customApis = ["responses", "anthropic_messages", "chat_completions"]
 
 function rawSettingsFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -211,6 +215,7 @@ function rawSettingsFixture(overrides: Record<string, unknown> = {}): Record<str
         profile: null,
         use_proxy: false,
       },
+      { name: "custom", adapter_request_apis: customApis },
     ],
     model_presets: [
       {
@@ -355,11 +360,11 @@ function channelFixture(): ChannelFeatureInfo[] {
   }]
 }
 
-async function mountEditor(overrides: Partial<ConfigEditorOptions> = {}) {
+async function mountEditor(overrides: Partial<ConfigEditorOptions> = {}, initial = rawSettingsFixture()) {
   const setup = await createTestRenderer({ width: 92, height: 28 })
   const mutations: Array<{ action: string; payload: Record<string, unknown> }> = []
   const providerModelCalls: Array<{ provider: string; refresh: boolean }> = []
-  let currentRaw = rawSettingsFixture()
+  let currentRaw = initial
   const openedUrls: string[] = []
   const copied: string[] = []
   const updatedSettings: SettingsPayloadSnapshot[] = []
@@ -402,7 +407,8 @@ async function mountEditor(overrides: Partial<ConfigEditorOptions> = {}) {
     requestMutation: async <T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> => {
       mutations.push({ action, payload })
       if (action === "settings.provider.test") {
-        return { provider: payload.provider, status: "ok", ok: true, model_count: 12, message: "Connected (12 models available)." } as T
+        // A public catalog succeeds even without credentials.
+        return { ok: true, verification: payload.api_key ? "reachable" : null, model_count: 12, message: "Connected." } as T
       }
       if (action === "settings.provider.update") {
         const providers = (currentRaw.providers as Array<Record<string, unknown>>).map((p) =>
@@ -589,6 +595,105 @@ describe("ConfigEditor WebUI-parity flows", () => {
       await flush(setup)
       expect(mutations.some((m) => m.action === "settings.model.probe")).toBe(true)
       expect(setup.captureCharFrame()).toContain("Hello there!")
+    } finally {
+      editor.destroy()
+      setup.renderer.destroy()
+    }
+  })
+
+  test("Quick Start checks the chosen region and warns when the key is unverified", async () => {
+    const provider = {
+      name: "minimax", label: "MiniMax", connection_test_supported: true,
+      default_api_base: "https://api.minimax.io/v1",
+      endpoint_presets: { require_selection: true, choices: [
+        { region: "global", api_base: "https://api.minimax.io/v1" },
+        { region: "cn", api_base: "https://api.minimax.cn/v1" },
+      ] },
+    }
+    const { setup, editor, mutations } = await mountEditor({}, rawSettingsFixture({ providers: [provider] }))
+    try {
+      await editor.open(true)
+      editor.openProviderConnect(provider.name, { fromQuickStart: true, returnPage: "setup-provider" })
+      await flush(setup)
+      expect(setup.captureCharFrame()).toContain("Choose an endpoint")
+      expect(setup.captureCharFrame()).not.toContain("api.minimax.io")
+
+      setup.mockInput.pressArrow("down")
+      setup.mockInput.pressEnter()
+      await setup.mockInput.typeText("regional-test-key")
+      setup.mockInput.pressEnter()
+      await flush(setup)
+      const testConnection = () => editor.runProviderConnectionTest(editor.findProvider(provider.name)!, editor.providerDraft!)
+      await testConnection()
+      await editor.saveCurrentProvider()
+      expect(mutations).toHaveLength(0)
+
+      setup.mockInput.pressArrow("up")
+      setup.mockInput.pressArrow("left")
+      await flush(setup)
+      expect(setup.captureCharFrame()).toContain("Mainland China")
+      expect(setup.captureCharFrame()).not.toContain("regional-test-key")
+      const pending = testConnection()
+      setup.mockInput.pressArrow("right")
+      await pending
+      expect(editor.providerTestNotice).toBeNull()
+
+      setup.mockInput.pressArrow("left")
+      await testConnection()
+      await flush(setup)
+      expect(setup.captureCharFrame()).toContain("key unverified")
+      expect(setup.captureCharFrame()).not.toContain("Connected")
+      setup.mockInput.pressKey("s", { ctrl: true })
+      await flush(setup)
+      expect(mutations.map((m) => m.action)).toEqual([
+        "settings.provider.test", "settings.provider.test", "settings.provider.update",
+      ])
+      for (const { payload } of mutations) {
+        expect(payload).toMatchObject({ provider: "minimax", api_base: "https://api.minimax.cn/v1", api_key: "regional-test-key" })
+      }
+    } finally {
+      editor.destroy()
+      setup.renderer.destroy()
+    }
+  })
+
+  test("editing either provider form invalidates completed and pending connection tests", async () => {
+    const { setup, editor } = await mountEditor()
+    try {
+      await editor.open(false)
+      const context = { fromQuickStart: false, returnPage: "models" } as const
+      for (const custom of [false, true]) {
+        if (custom) editor.openCustomProviderForm(context)
+        else editor.openProviderConnect("openai", context)
+        const draft = editor.providerDraft!
+        draft.apiBase = "https://gw.example.com/v1"
+        draft.showAdvanced = true
+        const probe = () => editor.runProviderConnectionTest(custom ? null : editor.findProvider("openai")!, draft)
+        const edit = (field: string) => {
+          const rows = custom ? buildCustomProviderRows(editor) : buildSetupConnectRows(editor)
+          const id = `${custom ? "custom" : "connect"}-${field}`
+          const row = rows.find((r) => r.kind === "action" && r.id === id)
+          if (row?.kind !== "action") throw new Error(`missing row ${id}`)
+          row.run()
+        }
+        // Change the protocol before the response arrives. A late success must not reappear.
+        const pending = probe()
+        edit("api")
+        await pending
+        expect(editor.providerTestNotice).toBeNull()
+        const fields = ["proxy", "headers", "query"]
+        if (!custom) fields.push("opt:openai_search")
+        for (const field of fields) {
+          await probe()
+          expect(editor.providerTestNotice).not.toBeNull()
+          edit(field)
+          if (field === "headers" || field === "query") {
+            await setup.mockInput.typeText('{"X-Test":"1"}')
+            setup.mockInput.pressEnter()
+          }
+          expect(editor.providerTestNotice).toBeNull()
+        }
+      }
     } finally {
       editor.destroy()
       setup.renderer.destroy()
@@ -799,23 +904,40 @@ describe("ConfigEditor WebUI-parity flows", () => {
       setup.mockInput.pressEnter()
       await flush(setup)
 
-      // Test connection live before creating!
-      for (let i = 0; i < 4; i += 1) setup.mockInput.pressArrow("down") // Test connection
+      setup.mockInput.pressArrow("down")
+      setup.mockInput.pressArrow("down") // API protocol
+      setup.mockInput.pressArrow("right")
+      setup.mockInput.pressEnter()
+      await flush(setup)
+      expect(setup.captureCharFrame()).toMatch(/API protocol +Messages/)
+
+      setup.mockInput.pressArrow("down")
+      setup.mockInput.pressArrow("down") // Test connection
       setup.mockInput.pressEnter()
       await waitForFrame(setup, (frame) => frame.includes("Connected (12 models available)"))
-      expect(mutations.some((m) =>
+      const tested = mutations.find((m) =>
         m.action === "settings.provider.test"
         && m.payload.provider === "custom"
         && m.payload.api_base === "https://gw.example.com/v1",
-      )).toBe(true)
+      )?.payload
+      expect(tested).toBeDefined()
+      expect(JSON.parse(String(tested?.api))).toEqual({ supported_apis: customApis, preferred_api: "anthropic_messages" })
+      expect(tested?.extra_headers).toBe("")
+      expect(tested?.extra_query).toBe("")
+
+      setup.mockInput.pressArrow("up")
+      setup.mockInput.pressArrow("up") // API protocol
+      setup.mockInput.pressArrow("right") // Messages -> Chat Completions
+      await flush(setup)
+      expect(setup.captureCharFrame()).toMatch(/API protocol +Chat Completions/)
+      expect(setup.captureCharFrame()).not.toContain("Connected (12 models available)")
 
       // Create custom provider via Ctrl+S -> transitions into preset creation.
       setup.mockInput.pressKey("s", { ctrl: true })
       await waitForFrame(setup, (frame) => frame.includes("Configure preset"))
-      expect(mutations.some((m) =>
-        m.action === "settings.provider.create"
-        && m.payload.name === "My Gateway",
-      )).toBe(true)
+      const created = mutations.find((m) => m.action === "settings.provider.create")!.payload
+      expect(created.name).toBe("My Gateway")
+      expect(JSON.parse(String(created.api))).toEqual({ supported_apis: customApis, preferred_api: "chat_completions" })
 
       // Esc returns straight back to Home (does not jump to unvisited provider picker!).
       setup.mockInput.pressEscape()

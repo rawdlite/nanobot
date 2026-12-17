@@ -1,24 +1,34 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { MessageCircleMore } from "@/icons";
+import { MessageCircleMore, Plus } from "@/icons";
+import { HoverHint } from "@/components/ui/tooltip";
+import type { QuoteSource } from "@/lib/composer-draft";
 import { useTranslation } from "react-i18next";
 
 import { useLiquidGlass } from "@/lib/liquid-glass";
 import { cn } from "@/lib/utils";
+import { selectionInk } from "./SelectionInk";
 
 const MAX_QUOTED_CONTEXT_CHARS = 4_000;
 
+export type QuoteSelection = (text: string, source: QuoteSource, focus: boolean) => void;
+export const SelectionToolbarContext = createContext<HTMLElement | null>(null);
+
 interface SelectionActionState {
   text: string;
-  left: number;
-  top: number;
-  above: boolean;
-  ink: ReturnType<typeof selectionInk>;
+  range: Range;
+  selectable: HTMLElement;
+  floating?: {
+    left: number;
+    top: number;
+    above: boolean;
+    ink: ReturnType<typeof selectionInk>;
+  };
 }
 
 interface AssistantSelectionActionProps {
   containerRef: RefObject<HTMLElement | null>;
-  onQuoteSelection?: (text: string) => void;
+  onQuoteSelection?: QuoteSelection;
 }
 
 function selectableAncestor(node: Node | null, container: HTMLElement): HTMLElement | null {
@@ -31,34 +41,6 @@ function selectedRangeRect(range: Range): DOMRect | null {
   const rect = range.getBoundingClientRect();
   if (rect.width > 0 || rect.height > 0) return rect;
   return range.getClientRects()[0] ?? null;
-}
-
-function selectionInk(range: Range, selectable: HTMLElement) {
-  const node = range.commonAncestorContainer;
-  const block = (node instanceof Element ? node : node.parentElement)?.closest<HTMLElement>(
-    "p, h1, h2, h3, h4, h5, h6, li, .whitespace-pre-wrap",
-  );
-  if (!block || !selectable.contains(block) || block.closest("pre, table") ||
-      block.querySelector("pre, ul, ol, p, img, svg:not(.selection-ink), .katex")) return null;
-
-  const bounds = block.getBoundingClientRect();
-  const fragments = Array.from(range.getClientRects()).filter(r => r.width && r.height)
-    .sort((a, b) => a.top - b.top || a.left - b.left);
-  const lines: DOMRect[] = [];
-  for (const r of fragments) {
-    const last = lines.at(-1);
-    // Adjacent inline elements can contribute overlapping boxes on the same line.
-    if (last && r.top < last.bottom - Math.min(r.height, last.height) / 2 &&
-        r.left <= last.right + 1 && r.right >= last.left - 1) {
-      const left = Math.min(last.left, r.left);
-      last.width = Math.max(last.right, r.right) - left;
-      last.x = left;
-      last.height = Math.max(last.bottom, r.bottom) - last.top;
-    } else {
-      lines.push(new DOMRect(r.left, r.top, r.width, r.height));
-    }
-  }
-  return lines.length ? { block, bounds, lines } : null;
 }
 
 function normalizedSelectionText(selection: Selection): string {
@@ -75,14 +57,15 @@ export function AssistantSelectionAction({
   onQuoteSelection,
 }: AssistantSelectionActionProps) {
   const { t } = useTranslation();
+  const toolbar = useContext(SelectionToolbarContext);
   const [action, setAction] = useState<SelectionActionState | null>(null);
   const frameRef = useRef<number | null>(null);
-  const actionRef = useRef<HTMLButtonElement>(null);
+  const actionRef = useRef<HTMLDivElement>(null);
   useLiquidGlass(actionRef, { rim: "along", refract: true, enabled: action !== null });
 
   useLayoutEffect(() => {
     const element = actionRef.current;
-    if (!action || !element) return;
+    if (!action?.floating || !element) return;
     const viewport = window.visualViewport;
     const viewportLeft = viewport?.offsetLeft ?? 0;
     const viewportTop = viewport?.offsetTop ?? 0;
@@ -101,27 +84,29 @@ export function AssistantSelectionAction({
         ? viewportBottom - padding - rect.bottom
         : 0;
     element.style.translate = `${shiftX}px ${shiftY}px`;
-    const ink = action.ink;
+    const ink = action.floating.ink;
     if (!ink) return;
-    ink.block.dataset.selectionInkHost = "";
     const observer = new ResizeObserver(() => {
       const { width, height } = ink.block.getBoundingClientRect();
       if (width !== ink.bounds.width || height !== ink.bounds.height) setAction(null);
     });
     observer.observe(ink.block);
-    return () => {
-      observer.disconnect();
-      delete ink.block.dataset.selectionInkHost;
-    };
+    return () => observer.disconnect();
   }, [action]);
 
   useEffect(() => {
     if (!onQuoteSelection) return;
+    let pointerDragging = false;
 
     const updateFromSelection = () => {
       if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+      if (pointerDragging) {
+        frameRef.current = null;
+        return;
+      }
       frameRef.current = requestAnimationFrame(() => {
         frameRef.current = null;
+        if (pointerDragging) return;
         const container = containerRef.current;
         const selection = window.getSelection();
         if (!container || !selection || selection.isCollapsed || selection.rangeCount === 0) {
@@ -132,8 +117,17 @@ export function AssistantSelectionAction({
         const start = selectableAncestor(range.startContainer, container);
         const end = selectableAncestor(range.endContainer, container);
         const text = normalizedSelectionText(selection);
+        if (!start || start !== end || !text) {
+          setAction(null);
+          return;
+        }
+        // The mobile toolbar follows the native selection, not its screen coordinates.
+        if (toolbar) {
+          setAction({ text, range, selectable: start });
+          return;
+        }
         const rect = selectedRangeRect(range);
-        if (!start || start !== end || !text || !rect) {
+        if (!rect) {
           setAction(null);
           return;
         }
@@ -143,82 +137,110 @@ export function AssistantSelectionAction({
         const viewportBottom = viewportTop + (viewport?.height ?? window.innerHeight);
         const above = rect.bottom + 52 > viewportBottom;
         setAction({
-          text,
-          left: rect.left + rect.width / 2,
-          top: above ? rect.top - 8 : rect.bottom + 8,
-          above,
-          ink: selection.rangeCount === 1 ? selectionInk(range, start) : null,
+          text, range, selectable: start,
+          floating: {
+            left: rect.left + rect.width / 2,
+            top: above ? rect.top - 8 : rect.bottom + 8,
+            above,
+            ink: selection.rangeCount === 1 ? selectionInk(range, "selection") : null,
+          },
         });
       });
     };
 
-    const dismiss = () => setAction(null);
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (target instanceof Element && target.closest("[data-selection-follow-up='true']")) return;
-      dismiss();
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    const dismiss = () => {
+      if (frameRef.current !== null) {
+        cancelAnimationFrame(frameRef.current);
+        frameRef.current = null;
+      }
+      setAction(null);
     };
-    const onKeyDown = (event: KeyboardEvent) => {
+    document.addEventListener("selectionchange", updateFromSelection, { signal });
+    document.addEventListener("keydown", (event) => {
       if (event.key === "Escape") dismiss();
-    };
-
-    document.addEventListener("selectionchange", updateFromSelection);
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("scroll", dismiss, true);
-    document.addEventListener("keydown", onKeyDown);
-    window.addEventListener("resize", dismiss);
-    window.visualViewport?.addEventListener("resize", dismiss);
-    window.visualViewport?.addEventListener("scroll", dismiss);
+    }, { signal });
+    if (!toolbar) {
+      const onPointerEnd = () => {
+        if (!pointerDragging) return;
+        pointerDragging = false;
+        updateFromSelection();
+      };
+      document.addEventListener("pointerdown", (event) => {
+        if (event.target instanceof Element && actionRef.current?.contains(event.target)) return;
+        if (event.pointerType !== "touch" && event.button === 0) pointerDragging = true;
+        dismiss();
+      }, { capture: true, signal });
+      document.addEventListener("pointerup", onPointerEnd, { capture: true, signal });
+      document.addEventListener("pointercancel", onPointerEnd, { capture: true, signal });
+      window.addEventListener("pointerup", onPointerEnd, { capture: true, signal });
+      window.addEventListener("pointercancel", onPointerEnd, { capture: true, signal });
+      window.addEventListener("blur", () => { pointerDragging = false; }, { signal });
+      document.addEventListener("scroll", dismiss, { capture: true, signal });
+      window.addEventListener("resize", dismiss, { signal });
+      window.visualViewport?.addEventListener("resize", dismiss, { signal });
+      window.visualViewport?.addEventListener("scroll", dismiss, { signal });
+    }
+    if (!window.getSelection()?.isCollapsed) updateFromSelection();
     return () => {
       if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
-      document.removeEventListener("selectionchange", updateFromSelection);
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("scroll", dismiss, true);
-      document.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("resize", dismiss);
-      window.visualViewport?.removeEventListener("resize", dismiss);
-      window.visualViewport?.removeEventListener("scroll", dismiss);
+      listeners.abort();
     };
-  }, [containerRef, onQuoteSelection]);
+  }, [containerRef, onQuoteSelection, toolbar]);
 
   if (!action || typeof document === "undefined") return null;
 
-  const { ink } = action;
-  return createPortal(<>
-    {ink && createPortal(
-      <svg aria-hidden="true" className="selection-ink pointer-events-none absolute inset-0 h-full w-full select-none fill-primary opacity-[0.15]">
-        {ink.lines.map((r, i) => <rect key={i} x={r.left - ink.bounds.left} y={r.top - ink.bounds.top}
-          width={r.width} height={r.height} rx={4} />)}
-      </svg>, ink.block,
-    )}
+  const { floating, selectable, range, text } = action;
+  const quote = (focus: boolean) => {
+    const unit = selectable.closest<HTMLElement>("[data-thread-display-unit]")?.dataset.threadDisplayUnit;
+    if (!unit) return;
+    const prefix = document.createRange();
+    prefix.selectNodeContents(selectable);
+    prefix.setEnd(range.startContainer, range.startOffset);
+    const start = prefix.toString().length;
+    const end = start + Math.min(range.toString().length, MAX_QUOTED_CONTEXT_CHARS);
+    onQuoteSelection?.(text, { unit, start, end }, focus);
+    window.getSelection()?.removeAllRanges();
+    setAction(null);
+  };
+  const controls = (
     <div
-      className="fixed z-[80]"
-      style={{
-        left: action.left,
-        top: action.top,
-        transform: action.above ? "translate(-50%, -100%)" : "translateX(-50%)",
-      }}
+      ref={actionRef}
+      data-selection-follow-up="true"
+      className={cn(
+        "liquid-glass-capsule text-popover-foreground",
+        "inline-flex items-center rounded-full text-[13px] font-medium leading-[1.25]",
+        toolbar
+          ? "absolute inset-0 m-auto h-7 w-fit max-w-full"
+          : "h-9 max-w-[calc(100vw-24px)] motion-safe:animate-in fade-in-0 zoom-in-95 slide-in-from-bottom-1 duration-150",
+      )}
+      onPointerDown={(event) => event.preventDefault()}
     >
-      <button
-        ref={actionRef}
-        type="button"
-        data-selection-follow-up="true"
-        className={cn(
-          "liquid-glass-capsule text-popover-foreground",
-          "inline-flex h-9 max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-full ps-3 pe-4 text-[13px] font-medium leading-[1.25] transition-transform duration-150 motion-reduce:transition-none motion-safe:active:scale-[0.98]",
-          "motion-safe:animate-in fade-in-0 zoom-in-95 slide-in-from-bottom-1 duration-150",
-        )}
-        onPointerDown={(event) => event.preventDefault()}
-        onClick={() => {
-          onQuoteSelection?.(action.text);
-          window.getSelection()?.removeAllRanges();
-          setAction(null);
-        }}
-      >
-        <MessageCircleMore className="h-3.5 w-3.5" aria-hidden />
+      <button type="button" onClick={() => quote(true)}
+        className={cn("flex h-full min-w-0 items-center gap-1.5 rounded-s-full px-3 hover:bg-foreground/5", toolbar && "touch-target")}>
+        <MessageCircleMore className="size-3.5 shrink-0" aria-hidden />
         <span className="truncate">{t("message.askAboutSelection")}</span>
       </button>
+      <span className="h-4 w-px shrink-0 bg-foreground/15" />
+      <HoverHint content={t("message.addQuote")}>
+        <button type="button" aria-label={t("message.addQuote")} onClick={() => quote(false)}
+          className={cn("grid h-full shrink-0 place-items-center rounded-e-full hover:bg-foreground/5", toolbar ? "touch-target w-11" : "w-9")}>
+          <Plus className="size-4" aria-hidden />
+        </button>
+      </HoverHint>
     </div>
-  </>, document.body,
   );
+  if (toolbar) return createPortal(controls, toolbar);
+  if (!floating) return null;
+  return createPortal(<>
+    {floating.ink?.overlay}
+    <div className="fixed z-40" style={{
+      left: floating.left,
+      top: floating.top,
+      transform: floating.above ? "translate(-50%, -100%)" : "translateX(-50%)",
+    }}>
+      {controls}
+    </div>
+  </>, document.body);
 }

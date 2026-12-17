@@ -50,6 +50,11 @@ export function transcriptionFormFromPayload(payload: SettingsPayload): Transcri
   };
 }
 
+export function transcriptionNumbersValid(form: TranscriptionSettingsUpdate): boolean {
+  return Number.isFinite(form.maxDurationSec) && form.maxDurationSec >= 1 && form.maxDurationSec <= 600 &&
+    Number.isFinite(form.maxUploadMb) && form.maxUploadMb >= 1 && form.maxUploadMb <= 100;
+}
+
 function TranscriptionLanguageInput({ value, onChange }: { value: string; onChange: (language: string) => void }) {
   const { t } = useTranslation();
   const errorId = useId();
@@ -86,6 +91,7 @@ function TranscriptionLanguageInput({ value, onChange }: { value: string; onChan
 
 export function TranscriptionSettings({
   embedded = false,
+  advancedOpenSignal,
   editCompletion,
   error,
   settings,
@@ -101,6 +107,7 @@ export function TranscriptionSettings({
   requiresRestartPending,
 }: {
   embedded?: boolean;
+  advancedOpenSignal?: number;
   editCompletion?: EditCompletion;
   error?: string;
   settings: SettingsPayload;
@@ -116,7 +123,8 @@ export function TranscriptionSettings({
   requiresRestartPending: boolean;
 }) {
   const { t } = useTranslation();
-  const localEdits = useEditCompletion(form, dirty, onSave, !editCompletion);
+  const numbersValid = transcriptionNumbersValid(form);
+  const localEdits = useEditCompletion(form, dirty, onSave, !editCompletion && numbersValid);
   const edits = editCompletion ?? localEdits;
   const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
   const transcription = settings.transcription ?? DEFAULT_TRANSCRIPTION_SETTINGS;
@@ -143,7 +151,7 @@ export function TranscriptionSettings({
         </SettingsRow>
         ) : null}
         <AnimatedPresencePanel open={embedded || form.enabled}>
-        <SettingsRow title={tx("settings.rows.transcriptionProvider", "Provider")}>
+        <SettingsRow targetId="voice:provider" title={tx("settings.rows.transcriptionProvider", "Provider")}>
           <ProviderPicker
             providers={transcription.providers}
             value={form.provider}
@@ -170,6 +178,7 @@ export function TranscriptionSettings({
           </div>
         </SettingsRow>
         <SettingsRow
+          targetId="voice:model"
           title={tx("settings.rows.transcriptionModel", "Model")}
           description={tx("settings.help.transcriptionModel", "Keep the default model unless your provider requires a specific model ID.")}
         >
@@ -180,14 +189,15 @@ export function TranscriptionSettings({
           />
         </SettingsRow>
         <SettingsRow
+          targetId="voice:language"
           title={tx("settings.rows.transcriptionLanguage", "Language")}
           description={tx("settings.help.transcriptionLanguage", "Optional language code, such as en for English, zh for Chinese, ja for Japanese, or ko for Korean.")}
         >
           <TranscriptionLanguageInput value={form.language}
             onChange={(language) => onChangeForm((prev) => ({ ...prev, language }))} />
         </SettingsRow>
-        <SettingsAdvancedOptions>
-        <SettingsRow title={tx("settings.rows.voiceDuration", "Maximum duration (seconds)")}>
+        <SettingsAdvancedOptions openSignal={advancedOpenSignal}>
+        <SettingsRow targetId="voice:duration" title={tx("settings.rows.voiceDuration", "Maximum duration (seconds)")}>
             <NumberInput
               value={form.maxDurationSec}
               min={1}
@@ -196,7 +206,7 @@ export function TranscriptionSettings({
               onChange={(maxDurationSec) => onChangeForm((prev) => ({ ...prev, maxDurationSec }))}
             />
         </SettingsRow>
-        <SettingsRow title={tx("settings.rows.voiceUpload", "Maximum upload size (MB)")}>
+        <SettingsRow targetId="voice:upload" title={tx("settings.rows.voiceUpload", "Maximum upload size (MB)")}>
             <NumberInput
               value={form.maxUploadMb}
               min={1}
@@ -213,6 +223,7 @@ export function TranscriptionSettings({
           autoSave
           dirty={dirty}
           saving={saving}
+          disabled={!numbersValid}
           pendingRestart={!embedded && requiresRestartPending}
           onSave={onSave}
           onRestart={onRestart}

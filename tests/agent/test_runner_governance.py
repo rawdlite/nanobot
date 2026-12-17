@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-import tiktoken
 
 from agent.runner_helpers import make_run_spec
 from agent.session_helpers import make_agent_loop
@@ -163,7 +163,7 @@ async def test_runner_history_summarization_and_governance_boundaries(monkeypatc
         old_answer = "old answer " * 2_000
         mp.setattr(
             "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
-            lambda _provider, _model, messages, _tools: (
+            lambda _provider, _model, messages, _tools, *, prefix=None: (
                 (600, "test-counter")
                 if any(message.get("content") == old_answer for message in messages)
                 else (100, "test-counter")
@@ -220,7 +220,7 @@ async def test_runner_history_summarization_and_governance_boundaries(monkeypatc
         provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="done"))
         mp.setattr(
             "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
-            lambda _provider, _model, messages, _tools: (
+            lambda _provider, _model, messages, _tools, *, prefix=None: (
                 (100, "test-counter")
                 if messages[0].get("content") == "fresh checkpoint"
                 else (600, "test-counter")
@@ -285,7 +285,7 @@ async def test_runner_history_summarization_and_governance_boundaries(monkeypatc
         full_result = "tool-result:" + ("x" * 4_000)
         tools.execute = AsyncMock(return_value=full_result)
 
-        def estimate_tool(_provider, _model, messages, _tools):
+        def estimate_tool(_provider, _model, messages, _tools, *, prefix=None):
             has_tool_result = any(message.get("role") == "tool" for message in messages)
             has_old_system = any(
                 message.get("role") == "system" and message.get("content") == "system"
@@ -345,7 +345,7 @@ async def test_runner_history_summarization_and_governance_boundaries(monkeypatc
         tools = _empty_tools()
         tools.execute = AsyncMock(side_effect=["result-1", "result-2"])
 
-        def estimate_repeated(_provider, _model, messages, _tools):
+        def estimate_repeated(_provider, _model, messages, _tools, *, prefix=None):
             system = messages[0].get("content")
             contents = {message.get("content") for message in messages}
             if "result-2" in contents:
@@ -440,7 +440,7 @@ async def test_runner_rejects_unfit_context_windows_and_hook_mutations(monkeypat
         old_answer = "old answer"
         current_input = "current input must remain intact"
 
-        def estimate_unfit(_provider, _model, messages, _tools):
+        def estimate_unfit(_provider, _model, messages, _tools, *, prefix=None):
             contents = {message.get("content") for message in messages}
             if old_answer in contents or current_input in contents:
                 return 600, "test-counter"
@@ -481,7 +481,7 @@ async def test_runner_rejects_unfit_context_windows_and_hook_mutations(monkeypat
         oversized = "hook-added-oversized-message"
         mp.setattr(
             "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
-            lambda _provider, _model, messages, _tools: (
+            lambda _provider, _model, messages, _tools, *, prefix=None: (
                 (2_000, "test-counter")
                 if any(oversized in str(message.get("content")) for message in messages)
                 else (100, "test-counter")
@@ -623,7 +623,7 @@ async def test_native_provider_compaction_boundaries_and_failure_semantics(monke
             tools.execute = AsyncMock(return_value="complete tool result")
             mp.setattr(
                 "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
-                lambda *_args: (100, "test-counter"),
+                lambda *_args, prefix=None: (100, "test-counter"),
             )
             consolidate = AsyncMock(return_value="portable checkpoint")
             consolidate_native = AsyncMock(return_value="portable checkpoint")
@@ -693,7 +693,7 @@ async def test_native_provider_compaction_boundaries_and_failure_semantics(monke
             ))
             mp.setattr(
                 "nanobot.agent.context_governance.estimate_prompt_tokens_chain",
-                lambda *_args: (100, "test-counter"),
+                lambda *_args, prefix=None: (100, "test-counter"),
             )
             notices: list[ContextCompactionEvent] = []
 
@@ -755,7 +755,7 @@ async def test_native_provider_compaction_boundaries_and_failure_semantics(monke
             assert state.usage.input_tokens == expected_usage
 
 
-async def test_runner_recovers_oversized_file_read_delta(tmp_path, monkeypatch, byte_encoding):
+async def test_runner_recovers_oversized_file_read_delta(tmp_path, monkeypatch, byte_encoding, cl100k_encoding):
     cases = (
         (200_000, 1, True),
         (100_000, 2, True),
@@ -765,7 +765,7 @@ async def test_runner_recovers_oversized_file_read_delta(tmp_path, monkeypatch, 
         case_dir = tmp_path / f"case_{index}"
         case_dir.mkdir()
         with monkeypatch.context() as mp:
-            encoding = byte_encoding if use_bytes else tiktoken.get_encoding("cl100k_base")
+            encoding = byte_encoding if use_bytes else cl100k_encoding
             mp.setattr("nanobot.utils.token_encoding._encoding", encoding)
             paths = [case_dir / f"result-{file_idx}.json" for file_idx in range(3)]
             for path in paths:
@@ -828,7 +828,7 @@ async def test_runner_recovers_oversized_file_read_delta(tmp_path, monkeypatch, 
             assert not (case_dir / ".nanobot" / "tool-results").exists(), ctx
 
 
-async def test_file_reads_that_fit_each_round_are_not_omitted(tmp_path, monkeypatch, byte_encoding):
+async def test_file_reads_that_fit_each_round_are_not_omitted(tmp_path, monkeypatch, byte_encoding, cl100k_encoding):
     cases = (
         (False, True, 200_000),
         (False, False, 40_000),
@@ -838,7 +838,7 @@ async def test_file_reads_that_fit_each_round_are_not_omitted(tmp_path, monkeypa
         case_dir = tmp_path / f"case_{index}"
         case_dir.mkdir()
         with monkeypatch.context() as mp:
-            encoding = byte_encoding if use_bytes else tiktoken.get_encoding("cl100k_base")
+            encoding = byte_encoding if use_bytes else cl100k_encoding
             mp.setattr("nanobot.utils.token_encoding._encoding", encoding)
             paths = [case_dir / f"result-{file_idx}.json" for file_idx in range(3)]
             for path in paths:
@@ -901,7 +901,7 @@ async def test_portable_compaction_survives_restart(tmp_path, monkeypatch, stop)
         "portable summary", ArchiveError("archive unavailable") if stop == "archive_error" else "second summary",
     ])
 
-    def estimate(_provider, _model, messages, _tools):
+    def estimate(_provider, _model, messages, _tools, *, prefix=None):
         contents = [m.get("content") for m in messages]
         pressure = stop == "first_request" or "result B" in contents
         oversized = (pressure and "portable summary" not in contents[0]) or "result C" in contents
@@ -959,6 +959,111 @@ async def test_portable_compaction_survives_restart(tmp_path, monkeypatch, stop)
             assert replay[-1]["content"] == ("done" if answered else f"result {calls[-1]}")
     finally:
         await reopened.state.aclose()
+
+
+@pytest.mark.parametrize("interrupt_after_fit", [False, True])
+async def test_archive_retry_preserves_pending_file_read_boundary(tmp_path, monkeypatch, interrupt_after_fit):
+    # With the suite's offline byte tokenizer each read fits on its own, but not the batch.
+    payloads = {
+        "accepted": "already seen", "large": "large record; " * 5_000, "small": "small record; " * 3_000,
+    }
+    for name, content in payloads.items():
+        (tmp_path / name).write_text(content, encoding="utf-8")
+
+    def read(name):
+        return ToolCallRequest(name, "read_file", {"path": str(tmp_path / name)})
+
+    def results(messages):
+        return {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+
+    provider = MagicMock(spec=LLMProvider)
+    provider.provider_name = "test"
+    provider.generation = GenerationSettings(max_tokens=100)
+    provider.chat_stream_with_retry = AsyncMock(side_effect=[
+        LLMResponse(content=None, tool_calls=[read("accepted")]),
+        LLMResponse(content=None, tool_calls=[read("large"), read("small")]),
+        *([RuntimeError("interrupted after fitting")] if interrupt_after_fit else []),
+        LLMResponse(content="retried"), LLMResponse(content="done"),
+    ])
+    archive = AsyncMock(side_effect=[ArchiveError("archive unavailable"), "accepted history summary"])
+
+    def open_loop():
+        loop = make_agent_loop(
+            workspace=tmp_path, bus=MessageBus(), provider=provider, model="test-model", context_window_tokens=100_000,
+        )
+        monkeypatch.setattr(loop.consolidator, "summarize_transcript", archive)
+        read_file = loop.tools.get("read_file")
+        execute = AsyncMock(wraps=read_file.execute)
+        monkeypatch.setattr(read_file, "execute", execute)
+        return loop, execute
+
+    key = "test:pending-read-retry"
+    loop, execute = open_loop()
+    try:
+        with pytest.raises(ArchiveError, match="archive unavailable"):
+            await loop.process_direct("inspect the files", session_key=key)
+        assert provider.chat_stream_with_retry.await_count == 2
+        assert execute.await_count == 3
+    finally:
+        await loop.aclose()
+
+    loop, execute = open_loop()
+    try:
+        # An idle scan or /new archive between the failed turn and the retry cannot archive unread bodies.
+        assert await loop.consolidator.compact_idle_session(key, runtime=loop.llm_runtime()) == ""
+        snapshot = await loop.sessions.state.read_replay(key)
+        assert snapshot is not None
+        raw_archive = AsyncMock(return_value="reset summary")
+        with monkeypatch.context() as mp:
+            mp.setattr(loop.consolidator.archiver, "archive", raw_archive)
+            assert await loop.consolidator.archive_session(
+                snapshot, archive_end=snapshot.total_message_count, runtime=loop.llm_runtime(),
+            ) == "reset summary"
+        assert list(results(raw_archive.await_args.kwargs["history"])) == ["accepted"]
+
+        if not interrupt_after_fit:
+            checkpointed = deepcopy(snapshot)
+            unfitted_idx = checkpointed.unfitted_tool_batch()
+            assert unfitted_idx is not None
+            checkpointed.commit_summary_checkpoint(
+                "prior checkpoint", insert_at=checkpointed.message_offset + unfitted_idx,
+            )
+            turn_history, batch = checkpointed.get_turn_history(extend_to_user=False)
+            assert batch is not None and batch.transcript_boundary == 1
+            assert turn_history[0]["role"] == "user"
+            assert turn_history[1]["role"] == "assistant"
+        if interrupt_after_fit:
+            with pytest.raises(RuntimeError, match="interrupted after fitting"):
+                await loop.process_direct("retry", session_key=key)
+            execute.assert_not_awaited()
+            await loop.aclose()
+            loop, execute = open_loop()
+        await loop.process_direct("retry", session_key=key)
+        assert archive.await_count == 2
+        for attempt in archive.await_args_list:
+            archived = results(attempt.args[0])
+            assert list(archived) == ["accepted"]
+            assert payloads["accepted"] in archived["accepted"]
+
+        request = provider.chat_stream_with_retry.await_args.kwargs["messages"]
+        assert request[1]["role"] == "user"
+        delivered = results(request)
+        assert set(delivered) == {"large", "small"}
+        assert "read_file result was not sent" in delivered["large"]
+        assert "large record; " not in delivered["large"]
+        assert payloads["small"] in delivered["small"]
+
+        await loop.process_direct("what did you see?", session_key=key)
+        assert provider.chat_stream_with_retry.await_count == 4 + int(interrupt_after_fit)
+        session = await loop.sessions.state.get(key)
+        assert payloads["large"] in results(session.messages)["large"]
+        replay = provider.chat_stream_with_retry.await_args.kwargs["messages"]
+        assert results(replay) == delivered
+        assert not any("large record; " in str(m.get("content")) for m in replay)
+        assert archive.await_count == 2
+        execute.assert_not_awaited()
+    finally:
+        await loop.aclose()
 
 
 async def test_recovered_file_read_results_survive_session_replay(tmp_path):
@@ -1153,6 +1258,19 @@ async def test_reported_usage_authority_floor_and_fallback_estimation(monkeypatc
             {"role": "user", "content": "previous request"},
             {"role": "assistant", "content": "appended response"},
         ]
+
+    # A lower count reported for the previous request cannot establish that the
+    # next request fits. The appended reply pushes the local count over budget.
+    initial = [{"role": "user", "content": "x" * 4_800}]
+    _, _, _, state = _make_state(
+        initial, usage=LLMUsage.reported(input_tokens=3_200, output_tokens=100),
+        measured_messages=initial,
+    )
+    state.config.context_window_tokens = 6_000
+    with pytest.raises(ContextWindowExceededError):
+        await ContextGovernor().prepare_request(
+            state, [*initial, {"role": "assistant", "content": "a" * 100}], tool_definitions=[],
+        )
 
     # 5. Estimated (non-reported) usage does not enforce a reported floor.
     with monkeypatch.context() as mp:

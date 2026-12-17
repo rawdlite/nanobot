@@ -1,21 +1,16 @@
 import { decodeNotification, isRecoveryState } from "../../../packages/client-events/notifications"
 
 import type {
+  FileDiff,
   FileEditEvent,
   InboundEvent,
   MediaAttachment,
+  SidebarStatePayload,
   TokenUsage,
   ToolProgressEvent,
   UserEditInput,
   WorkspaceScopePayload,
 } from "./types"
-
-interface FileDiff {
-  format: "unified" | string
-  context?: number
-  truncated?: boolean
-  text?: string
-}
 
 const CHAT_EVENTS = new Set([
   "attached",
@@ -118,6 +113,26 @@ export function isWorkspaceScope(value: unknown): value is WorkspaceScopePayload
     && optional(value.restrict_to_workspace, "boolean")
 }
 
+function isSidebarState(value: unknown): value is SidebarStatePayload {
+  if (!isRecord(value)) return false
+  if (!optional(value.schema_version, "number")) return false
+  if (
+    value.pinned_keys !== undefined
+    && (!Array.isArray(value.pinned_keys) || !value.pinned_keys.every((key) => typeof key === "string"))
+  ) return false
+  if (
+    value.title_overrides !== undefined
+    && (!isRecord(value.title_overrides)
+      || !Object.values(value.title_overrides).every((title) => typeof title === "string"))
+  ) return false
+  if (
+    value.updated_at !== undefined
+    && value.updated_at !== null
+    && typeof value.updated_at !== "string"
+  ) return false
+  return true
+}
+
 export interface WebUIResponseEvent {
   event: "webui_response"
   request_id: string
@@ -162,6 +177,14 @@ export function decodeInboundEvent(value: unknown): InboundEvent | null | undefi
       && (record.model_preset === undefined
         || record.model_preset === null
         || typeof record.model_preset === "string")
+      ? value as InboundEvent
+      : null
+  }
+  if (name === "sessions_changed") {
+    return value as InboundEvent
+  }
+  if (name === "sidebar_state_updated") {
+    return isSidebarState(record.state)
       ? value as InboundEvent
       : null
   }

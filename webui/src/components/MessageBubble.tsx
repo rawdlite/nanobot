@@ -1,6 +1,7 @@
 import {
   useCallback,
   useContext,
+  useEffect,
   useId,
   useLayoutEffect,
   useMemo,
@@ -40,10 +41,13 @@ import { StreamingLabelSheen } from "@/components/ui/streaming-label-sheen";
 import { ThreadDivider } from "@/components/thread/ThreadDivider";
 import { ContextCompactionNotice } from "@/components/thread/ContextCompactionNotice";
 import { UserMessageText } from "@/components/UserMessageText";
+import { isAnswerClosed } from "@/lib/activity-timeline";
 import { linkMessageAttachments, type LinkedAttachment } from "@/lib/inline-attachments";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { HoverHint } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { useCopyFeedback } from "@/hooks/useCopyFeedback";
+import { useOverlayEscapeFocus } from "@/hooks/useOverlayEscapeFocus";
 import { fmtDateTime, formatMessageEndTime, formatMessageHoverTime } from "@/lib/format-time";
 import { toMediaAttachment } from "@/lib/media";
 import { matchingSlashCommand } from "@/lib/slash-command";
@@ -158,7 +162,7 @@ export function MessageBlockMenuActions({
     <div className={sheet ? "flex w-full flex-col gap-1" : "flex min-w-0 flex-col items-start"}>
       <div className={sheet ? "flex flex-col items-stretch gap-1" : "flex max-w-full items-center"}>
         {!sheet && hasText ? <MessageCopyButton message={message} className="shrink-0" /> : null}
-        {!sheet && fallbackSources}
+        {!sheet && !isTurnStreaming && fallbackSources}
         {onEdit ? (
           <HoverHint enabled={!sheet} content={editDisabledReason || t("message.editMessage")}>
             <span
@@ -191,7 +195,7 @@ export function MessageBlockMenuActions({
         ) : null}
       </div>
       {sheet && fallbackSources}
-      {(time || automation) && (
+      {!isTurnStreaming && (time || automation) && (
         <div data-message-block-metadata className={cn("leading-4 text-muted-foreground", sheet
           ? "mt-0.5 w-full border-t border-border/45 px-2 pt-1 text-xs"
           : "flex max-w-full items-center gap-1 ps-[calc((var(--message-block-action-width)-0.875rem)/2)] text-ui-label")}>
@@ -245,6 +249,8 @@ function UserDeliveryStatus({
   errorDetail?: string;
 }) {
   const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const escapeFocus = useOverlayEscapeFocus();
   if (status !== "failed") return null;
 
   if (errorDetail === "temporary_chat_command_rejected") {
@@ -253,31 +259,50 @@ function UserDeliveryStatus({
 
   const label = t("message.delivery.failed");
   const { title, body } = deliveryErrorCopy(errorKind, t);
+  const details = (
+    <>
+      <p className="font-medium text-popover-foreground">{title}</p>
+      <p className="mt-1 leading-relaxed text-muted-foreground">{body}</p>
+    </>
+  );
   return (
     <>
-      <HoverHint
-        side="top"
-        align="end"
-        contentClassName="max-w-72 px-3 py-2.5 text-left"
-        content={<>
-          <p className="font-medium text-popover-foreground">{title}</p>
-          <p className="mt-1 leading-relaxed text-muted-foreground">{body}</p>
-        </>}
-      >
-          <button
-            type="button"
-            aria-label={`${label}: ${title}`}
-            className={cn(
-              "inline-flex items-center gap-1 rounded-sm text-[12px] leading-none",
-              "text-destructive/80 transition-colors hover:text-destructive",
-              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              "dark:text-red-400/80 dark:hover:text-red-400",
-            )}
-          >
-            <CircleAlert className="h-3.5 w-3.5" aria-hidden />
-            {label}
-          </button>
-      </HoverHint>
+      <Popover open={open} onOpenChange={setOpen}>
+        <HoverHint
+          enabled={!open}
+          side="top"
+          align="end"
+          contentClassName="max-w-72 px-3 py-2.5 text-left"
+          content={details}
+        >
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              {...escapeFocus.triggerProps}
+              aria-label={`${label}: ${title}`}
+              className={cn(
+                "touch-target inline-flex items-center gap-1 rounded-sm text-[12px] leading-none",
+                "text-destructive/80 transition-colors hover:text-destructive",
+                "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                "dark:text-red-400/80 dark:hover:text-red-400",
+              )}
+            >
+              <CircleAlert className="h-3.5 w-3.5" aria-hidden />
+              {label}
+            </button>
+          </PopoverTrigger>
+        </HoverHint>
+        <PopoverContent
+          side="top"
+          align="end"
+          aria-label={title}
+          {...escapeFocus.contentProps}
+          onOpenAutoFocus={(event) => event.preventDefault()}
+          className="max-w-72 rounded-control px-3 py-2.5 text-left text-xs"
+        >
+          {details}
+        </PopoverContent>
+      </Popover>
       <span role="alert" aria-live="assertive" className="sr-only">
         {title}. {body}
       </span>
@@ -464,15 +489,47 @@ export function MessageBubble({
     );
   }
 
+  return (
+    <AssistantMessageBody
+      message={message}
+      contextMenu={contextMenu}
+      onOpenFilePreview={onOpenFilePreview}
+    />
+  );
+}
+
+function AssistantMessageBody({
+  message,
+  contextMenu,
+  onOpenFilePreview,
+}: {
+  message: UIMessage;
+  contextMenu?: ReactNode;
+  onOpenFilePreview?: (path: string) => void;
+}) {
+  const { t } = useTranslation();
   const assistantContent = message.content;
   const empty = assistantContent.trim().length === 0;
   const media = message.media ?? [];
   const reasoning = message.role === "assistant" ? message.reasoning ?? "" : "";
   const reasoningStreaming = !!(message.role === "assistant" && message.reasoningStreaming);
   const hasReasoning = reasoning.length > 0 || reasoningStreaming;
+  const [announceCompleted, setAnnounceCompleted] = useState(false);
+  const sawStreamingRef = useRef(!!message.isStreaming);
+  useEffect(() => {
+    if (message.isStreaming) {
+      sawStreamingRef.current = true;
+      setAnnounceCompleted(false);
+    } else if (sawStreamingRef.current && !empty) {
+      sawStreamingRef.current = false;
+      setAnnounceCompleted(true);
+    }
+  }, [empty, message.isStreaming]);
+
   return (
     <div
       data-assistant-message
+      aria-busy={message.isStreaming || undefined}
       className="group/assistant relative w-full text-reading"
     >
       {contextMenu}
@@ -487,9 +544,16 @@ export function MessageBubble({
         <ThinkingState />
       ) : empty && message.isStreaming ? null : (
         <InlineImageProvider>
-          <div data-assistant-selectable={message.isStreaming ? undefined : "true"}>
+          <div data-assistant-selectable={isAnswerClosed(message) ? "true" : undefined}>
             {message.renderAs === "text" ? (
-              <CodeBlock language="text" code={assistantContent} highlight={false} ansi={false} />
+              <CodeBlock
+                language="text"
+                code={assistantContent}
+                highlight={false}
+                ansi={false}
+                streamingBlur={!!message.isStreaming}
+                streamingPaced={!!message.isStreaming}
+              />
             ) : (
               /* A mode switch rebuilds Streamdown's subtree and moves the scroll anchor. */
               <MarkdownText
@@ -504,6 +568,11 @@ export function MessageBubble({
           {media.length > 0 ? <MessageMedia media={media} align="left" /> : null}
         </InlineImageProvider>
       )}
+      {announceCompleted ? (
+        <span role="status" aria-live="polite" className="sr-only">
+          {t("message.assistantAnswerReady")}
+        </span>
+      ) : null}
     </div>
   );
 }

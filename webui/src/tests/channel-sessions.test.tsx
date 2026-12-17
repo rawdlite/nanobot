@@ -4,11 +4,9 @@ import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
 import App from "@/App";
 import i18n from "@/i18n";
-import { clearReloadCache } from "@/lib/reload-cache";
 import { normalizeSessionHandle } from "@/lib/session-handle";
 import { ThreadTranscript } from "@/lib/thread-transcript";
 import type { InboundEvent, Outbound, ThreadProjectionEvent } from "@/lib/types";
-import { webuiThreadCache } from "@/lib/webui-thread-cache";
 
 vi.mock("@/lib/bootstrap", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/bootstrap")>(),
@@ -129,8 +127,7 @@ beforeEach(async () => {
 });
 afterEach(() => {
   cleanup();
-  clearReloadCache();
-  webuiThreadCache.clear();
+  sessionStorage.clear();
   vi.unstubAllGlobals();
 });
 
@@ -163,9 +160,9 @@ it("opens existing topics and DMs by their full keys from the platform filter, s
   expect(thread().queryByText("Telegram")).not.toBeInTheDocument();
   expect(window.location.hash).toBe(`#/chat/${encodeURIComponent(CATS.key)}`);
   expect(historyReads).toEqual(expect.arrayContaining([NATIVE_KEY, CATS.key, DOGS.key, DM.key]));
-  expect(TestSocket.current.sent).toEqual(expect.arrayContaining([
-    { type: "attach", chat_id: CATS.id }, { type: "attach", chat_id: DOGS.id }, { type: "attach", chat_id: DM.id },
-  ]));
+  for (const { id } of [CATS, DOGS, DM]) {
+    expect(TestSocket.current.sent).toContainEqual({ type: "attach", chat_id: id, include_streams: true });
+  }
 });
 
 it("streams WebUI sends by alias and reloads channel-origin turns under the canonical key", async () => {
@@ -306,7 +303,7 @@ it("selects channel and native topics together for archiving, without deleting t
   const cats = await overview.findByRole("button", { name: "Cat topic prompt" });
   const catRow = cats.closest("li")!;
   await user.click(within(catRow).getByRole("button", { name: "Topic actions for Cat topic prompt" }));
-  expect((await screen.findAllByRole("menuitem")).map((item) => item.textContent)).toEqual(["Pin", "Archive"]);
+  expect((await screen.findAllByRole("menuitem")).map((item) => item.textContent)).toEqual(["Select", "Pin", "Archive"]);
   await user.keyboard("{Escape}");
   const nativeSelection = overview.getByRole("button", { name: "Select: Native topic" });
   await user.click(nativeSelection);
@@ -398,7 +395,7 @@ it("avoids attaching sliced keys on channel deep links, accepts 6-char handles, 
   expect(TestSocket.current.sent.filter((frame) => frame.type === "attach")).toEqual([]);
   releaseSessions();
   await screen.findByText(/See/);
-  await waitFor(() => expect(TestSocket.current.sent).toContainEqual({ type: "attach", chat_id: CATS.id }));
+  await waitFor(() => expect(TestSocket.current.sent).toContainEqual({ type: "attach", chat_id: CATS.id, include_streams: true }));
   const attachedIds = new Set(TestSocket.current.sent.filter((frame) => frame.type === "attach").map((frame) => frame.chat_id));
   expect(attachedIds).toEqual(new Set([CATS.id]));
   expect(requestedUrls.some((url) => url.includes("/file-preview"))).toBe(false);

@@ -40,6 +40,21 @@ InputLocator = Callable[[Session, HistoryReader], tuple[int, int, int, HistoryFa
 HistoryScope = bool | Literal["replay"]
 
 
+def _copy_checkpoint_value(value: object) -> object:
+    """Copy the recovery tree without dispatching deepcopy for every message key and string."""
+    if type(value) is str or value is None:
+        return value
+    if type(value) is dict:
+        return _copy_checkpoint(cast("dict[str, object]", value))
+    if type(value) is list:
+        return [_copy_checkpoint_value(item) for item in cast("list[object]", value)]
+    return deepcopy(value)
+
+
+def _copy_checkpoint(payload: Mapping[str, object]) -> dict[str, object]:
+    return {key: _copy_checkpoint_value(value) for key, value in payload.items()}
+
+
 @dataclass(slots=True)
 class _CachedSession:
     session: Session
@@ -375,6 +390,7 @@ class SessionState:
 
     def _publish(
         self, session: Session, *, history: bool = True, message_start: int | None = None,
+        owned_header: bool = False,
     ) -> None:
         """Publish owner-private records only after the enclosing transaction committed."""
         with self._cache_lock:
@@ -385,7 +401,8 @@ class SessionState:
                     return
                 updated = replace(
                     session,
-                    metadata=deepcopy(session.metadata), provider_state=deepcopy(session.provider_state),
+                    metadata=session.metadata if owned_header else deepcopy(session.metadata),
+                    provider_state=session.provider_state if owned_header else deepcopy(session.provider_state),
                     messages=cached.session.messages, last_consolidated=cached.session.last_consolidated,
                     _message_offset=cached.session.message_offset,
                 )
@@ -572,7 +589,8 @@ class SessionState:
 
     async def create_child(
         self, parent_key: str, key: str, *, metadata: Mapping[str, Any],
-        content: str, policy: SessionPolicy,
+        content: str | None = None, policy: SessionPolicy,
+        expected_parent_generation: str | None = None,
     ) -> Session:
         """Establish a child and its parent before execution leaves the owner."""
         values = deepcopy(dict(metadata))
@@ -580,6 +598,10 @@ class SessionState:
         def create() -> Session:
             def write() -> Session:
                 parent = self._load(parent_key, history=False)
+                if expected_parent_generation is not None and (
+                    parent is None or parent.generation != expected_parent_generation
+                ):
+                    raise SessionConflictError("child belongs to a replaced session")
                 if parent is None:
                     with self._cache_lock:
                         if parent_key in self._retired:
@@ -593,15 +615,24 @@ class SessionState:
                 )
                 child = Session(key=key, policy=effective, metadata=values)
                 child.metadata[PARENT_SESSION_KEY] = parent_key
-                child.add_message("user", content)
+                if content is not None:
+                    child.add_message("user", content)
                 self._commit(child)
                 return child
 
             child = self._store.run_write(write)
+            if child.policy.persist and (not child.policy.log_content or child.policy.disabled_tools):
+                with self._cache_lock:
+                    self._policies[key] = child.policy
             self._publish(child)
             return self._draft(child)
 
         return await self._execute((parent_key, key), create, operation_name="create_child")
+
+    async def is_private(self, key: str) -> bool:
+        """Return whether *key* currently refers to a non-public (background) session."""
+        header = self.peek_header(key) or await self.read_header(key)
+        return header is not None and not self._types.public_history(header.metadata)
 
     @staticmethod
     def _refresh(draft: Session, fresh: Session) -> None:
@@ -654,6 +685,7 @@ class SessionState:
             fields_to_merge.append("provider_state")
         else:
             metadata_keys.discard("_last_usage")
+            metadata_keys.discard("_archive_input_digest")
         missing = object()
         for key in metadata_keys:
             before = baseline.metadata.get(key, missing)
@@ -810,10 +842,19 @@ class SessionState:
         baseline = draft._baseline  # pyright: ignore[reportPrivateUsage]
         generation = baseline.generation if baseline is not None else None
         def commit() -> Session:
-            request = deepcopy(dict(payload))
+            request = _copy_checkpoint(payload)
 
             def write() -> Session:
-                current = self._load(draft.key, history=False)
+                # A checkpoint replaces the previous recovery record. Avoid reading and
+                # decoding it again when the owner's snapshot still matches SQLite.
+                cached = self._cached_view(draft.key)
+                if (
+                    cached is not None and cached.policy.persist
+                    and self._store.read_version(draft.key) == (cached.generation, cached.revision)
+                ):
+                    current = replace(cached, messages=[], metadata=dict(cached.metadata))
+                else:
+                    current = self._load(draft.key, history=False)
                 if current is None:
                     raise SessionConflictError("checkpoint requires accepted input")
                 if current.generation != generation:
@@ -835,11 +876,11 @@ class SessionState:
                 return current
 
             current = self._store.run_write(write)
-            self._publish(current, history=not current.policy.persist)
+            self._publish(current, history=not current.policy.persist, owned_header=True)
             return current
         committed = await self._execute(draft.key, commit)
         # Only the checkpoint fields have committed; preserve other local changes.
-        draft.metadata[_CHECKPOINT_KEY] = deepcopy(committed.metadata[_CHECKPOINT_KEY])
+        draft.metadata[_CHECKPOINT_KEY] = _copy_checkpoint(committed.metadata[_CHECKPOINT_KEY])
         if baseline is not None:
             metadata = {**baseline.metadata, _CHECKPOINT_KEY: committed.metadata[_CHECKPOINT_KEY]}
             next_revision = (
@@ -962,6 +1003,9 @@ class SessionState:
             session.commit_summary_checkpoint(
                 summary, insert_at=archive_end, last_active=source.updated_at,
             )
+            if archive_end < source.total_message_count:
+                # Count the inserted marker but not messages that arrived during compaction.
+                session.metadata["_last_summary"]["captured_end"] = source.total_message_count + 1
             session.invalidate_model_context()
 
         await self._execute(
@@ -1036,10 +1080,10 @@ class SessionState:
         if values:
             await self._execute(values, lambda: self._store.set_archived(values, archived), operation_name="set_archived")
 
-    async def typed_session_headers(self, session_type: str) -> list[tuple[str, dict[str, Any]]]:
+    async def active_subagent_headers(self) -> list[tuple[str, dict[str, Any]]]:
         return await self._execute(
-            None, lambda: self._store.typed_session_headers(session_type),
-            operation_name="typed_session_headers", write=False,
+            None, self._store.active_subagent_headers,
+            operation_name="active_subagent_headers", write=False,
         )
 
     async def recovery_candidates(self, key_prefix: str) -> list[tuple[str, bool]]:
@@ -1354,7 +1398,10 @@ class SessionState:
                     if current in removed:
                         continue
                     removed.add(current)
-                    pending.extend(self._store.child_session_keys(current))
+                    for child_key in self._store.child_session_keys(current):
+                        child_meta = self._store.read_metadata(child_key)
+                        if child_meta is None or not self._types.public_history(child_meta["metadata"]):
+                            pending.append(child_key)
                     pending.extend(transient_children.get(current, ()))
                     deleted = self._store.delete(current) or deleted
                 return deleted, removed

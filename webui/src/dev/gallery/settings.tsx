@@ -38,7 +38,7 @@ import { Sample, StatePicker, type ComponentExample } from "./example";
 import { useGalleryTranslation } from "./i18n";
 
 const providers: SettingsPayload["providers"] = [
-  { name: "openai", label: "OpenAI", configured: true, auth_type: "api_key", model_catalog: "builtin", model_api_configurable: true,
+  { name: "openai", label: "OpenAI", configured: true, auth_type: "api_key", model_catalog: "builtin",
     request_apis: ["responses", "chat_completions"], provider_api_configurable: true },
   { name: "anthropic", label: "Anthropic", configured: true, auth_type: "api_key", model_catalog: "builtin", request_apis: ["anthropic_messages"] },
   { name: "openai_codex", label: "OpenAI Codex", configured: true, auth_type: "oauth", model_catalog: "builtin" },
@@ -63,7 +63,7 @@ export const settings: SettingsPayload = {
   transcription: { enabled: true, provider: "groq", provider_configured: true, model: "whisper-large-v3", language: null,
     max_duration_sec: 120, max_upload_mb: 25, providers: [{ name: "groq", label: "Groq", configured: true }] },
   runtime: { config_path: "config.json", workspace_path: "workspace", gateway_host: "127.0.0.1", gateway_port: 8765,
-    heartbeat: { enabled: true, interval_s: 1800 }, dream: { schedule: "0 3 * * *" } },
+    dream: { schedule: "0 3 * * *" } },
   advanced: { restrict_to_workspace: true, ssrf_whitelist_count: 0, webui_allow_local_service_access: true,
     webui_default_access_mode: "default", private_service_protection_enabled: true, mcp_server_count: 0,
     exec_enabled: true, exec_path_prepend_set: false, exec_path_append_set: false },

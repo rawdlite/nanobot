@@ -9,12 +9,12 @@ import type {
 import { suggestedPresetName } from "./provider-catalog"
 import type { ChannelDraft, PresetDraft, ProviderDraft } from "./types"
 
-export function jsonObjectToText(value: Record<string, unknown> | null | undefined): string {
+function jsonObjectToText(value: Record<string, unknown> | null | undefined): string {
   if (!value || Object.keys(value).length === 0) return ""
   return JSON.stringify(value, null, 2)
 }
 
-export function parseOptionalJsonObject(
+function parseOptionalJsonObject(
   raw: string,
   fieldLabel: string,
 ): { ok: true; value: Record<string, unknown> | null } | { ok: false; error: string } {
@@ -171,9 +171,15 @@ export function buildProviderTestPayload(
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     provider: provider ? provider.name : "custom",
+    api_base: draft.apiBase.trim(),
     use_proxy: draft.useProxy,
   }
-  if (draft.apiBase.trim()) payload.api_base = draft.apiBase.trim()
+  if (!provider || provider.providerApiConfigurable) {
+    payload.api = draft.api ? JSON.stringify(draft.api) : ""
+  }
+  const fields = provider ? new Set(provider.advancedFields) : null
+  if (!fields || fields.has("extra_headers")) payload.extra_headers = draft.extraHeaders.trim()
+  if (!fields || fields.has("extra_query")) payload.extra_query = draft.extraQuery.trim()
   if (draft.apiKeyEdited && draft.apiKey.trim()) payload.api_key = draft.apiKey.trim()
   return payload
 }
@@ -268,7 +274,7 @@ export function applySelectedModelToPresetDraft(
   return next
 }
 
-export function validatePresetDraft(
+function validatePresetDraft(
   draft: PresetDraft,
   existingPresetNames: string[],
 ): string | null {
@@ -410,6 +416,6 @@ export function formatApiLabel(api: string | null): string {
   if (!api) return "Auto"
   if (api === "responses") return "Responses"
   if (api === "chat_completions") return "Chat Completions"
-  if (api === "messages") return "Messages"
+  if (api === "anthropic_messages") return "Messages"
   return api
 }

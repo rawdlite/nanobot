@@ -6,12 +6,11 @@ import { floatingSurfaceElevationClassName } from "@/components/ui/floating-surf
 import { MOTION_SPRINGS } from "@/components/ui/motion-presets";
 import { useMotionAllowed } from "@/components/ui/motion-primitives";
 import { cn } from "@/lib/utils";
-import type { UIMessage } from "@/lib/types";
-import { type PromptAnchor, userPromptAnchors } from "./promptNavigation";
+import type { PromptAnchor } from "./promptNavigation";
 
 interface PromptRailProps {
-  messages: UIMessage[];
-  prompts?: PromptAnchor[];
+  prompts: readonly PromptAnchor[];
+  userIds: string;
   onJumpToPrompt: (promptId: string) => void;
   scrollRef: RefObject<HTMLDivElement>;
   navigationFrame?: HTMLElement | null;
@@ -22,25 +21,23 @@ const EDGE = 20;
 const WIDTHS = [28, 22, 16, 11];
 
 /** Complete logical list; only the visible markers and one preview are mounted. */
-export const PromptRail = memo(function PromptRail({ messages, prompts, onJumpToPrompt, scrollRef, navigationFrame }: PromptRailProps) {
+export const PromptRail = memo(function PromptRail({ prompts, userIds, onJumpToPrompt, scrollRef, navigationFrame }: PromptRailProps) {
   const { t } = useTranslation();
   const motionAllowed = useMotionAllowed();
-  const anchors = useMemo(() => prompts ?? userPromptAnchors(messages), [prompts, messages]);
-  const anchorPositions = useMemo(() => new Map(anchors.map((anchor, index) => [anchor.id, index])), [anchors]);
-  // Assistant token updates do not change which user elements need observation.
-  const userIds = messages.filter((message) => message.role === "user").map((message) => message.id).join("\n");
+  const anchorPositions = useMemo(() => new Map(prompts.map((anchor, index) => [anchor.id, index])), [prompts]);
   const railRef = useRef<HTMLDivElement>(null);
-  const frameRef = useRef<HTMLDivElement>(null);
+  const frameRef = useRef<HTMLElement>(null);
+  const programmaticScrollRef = useRef<number | null>(null);
   const [frame, setFrame] = useState<{ center: number; height: number } | null>(null);
   const inside = useRef(false);
   const [height, setHeight] = useState(300);
   const [scrollTop, setScrollTop] = useState(0);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [focused, setFocused] = useState<number | null>(null);
-  const contentHeight = Math.max(height, (anchors.length - 1) * GAP + EDGE * 2);
-  const padding = (contentHeight - (anchors.length - 1) * GAP) / 2;
+  const contentHeight = Math.max(height, (prompts.length - 1) * GAP + EDGE * 2);
+  const padding = (contentHeight - (prompts.length - 1) * GAP) / 2;
   const first = Math.max(0, Math.floor((scrollTop - padding) / GAP) - 4);
-  const end = Math.min(anchors.length, Math.ceil((scrollTop + height - padding) / GAP) + 5);
+  const end = Math.min(prompts.length, Math.ceil((scrollTop + height - padding) / GAP) + 5);
 
   useLayoutEffect(() => {
     const rail = railRef.current;
@@ -68,7 +65,7 @@ export const PromptRail = memo(function PromptRail({ messages, prompts, onJumpTo
       observer.observe(pane);
     }
     return () => observer.disconnect();
-  }, [anchors.length >= 2, navigationFrame]);
+  }, [prompts.length >= 2, navigationFrame]);
 
   useEffect(() => {
     const scroller = scrollRef.current;
@@ -118,29 +115,40 @@ export const PromptRail = memo(function PromptRail({ messages, prompts, onJumpTo
     };
   }, [userIds, scrollRef]);
 
+  const scrollRailTo = (rail: HTMLDivElement, target: number) => {
+    const maxScroll = rail.scrollHeight > rail.clientHeight ? rail.scrollHeight - rail.clientHeight : null;
+    const clamped = maxScroll === null ? Math.max(0, target) : Math.max(0, Math.min(maxScroll, target));
+    if (Math.abs(rail.scrollTop - clamped) > 0.5) {
+      rail.scrollTop = clamped;
+      programmaticScrollRef.current = rail.scrollTop;
+    }
+    setScrollTop(rail.scrollTop);
+  };
+
   useEffect(() => {
     if (inside.current) return;
     const rail = railRef.current;
     const index = activeId ? anchorPositions.get(activeId) : undefined;
     if (rail && index !== undefined) {
-      rail.scrollTop = Math.max(0, padding + index * GAP - height / 2);
-      setScrollTop(rail.scrollTop);
+      scrollRailTo(rail, padding + index * GAP - height / 2);
     }
   }, [activeId, anchorPositions, height, padding]);
 
-  if (anchors.length < 2) return null;
-  const preview = focused === null ? undefined : anchors[focused];
+  if (prompts.length < 2) return null;
+  const preview = focused === null ? undefined : prompts[focused];
+  const activeIndex = activeId ? anchorPositions.get(activeId) : undefined;
+  const preferredTabStop = focused ?? activeIndex ?? first;
+  const tabStopIndex = preferredTabStop >= first && preferredTabStop < end ? preferredTabStop : first;
   const moveFocus = (index: number) => {
     const rail = railRef.current;
     if (!rail) return;
-    const next = Math.max(0, Math.min(anchors.length - 1, index));
-    rail.scrollTop = Math.max(0, padding + next * GAP - height / 2);
-    setScrollTop(rail.scrollTop);
+    const next = Math.max(0, Math.min(prompts.length - 1, index));
+    scrollRailTo(rail, padding + next * GAP - height / 2);
     setFocused(next);
     requestAnimationFrame(() => rail.querySelector<HTMLButtonElement>('[data-prompt-index="' + next + '"]')?.focus());
   };
 
-  return <div
+  return <nav
     ref={frameRef}
     aria-label={t("thread.promptNavigator.railAria")}
     className="thread-prompt-rail pointer-events-auto absolute inset-y-[10%] z-20 w-9"
@@ -149,22 +157,36 @@ export const PromptRail = memo(function PromptRail({ messages, prompts, onJumpTo
     onPointerLeave={() => { inside.current = false; setFocused(null); }}
   >
     <div ref={railRef} data-testid="prompt-rail-scroll" className="thread-prompt-rail-scroll h-full overflow-y-auto overscroll-contain"
-      onScroll={(event) => { setScrollTop(event.currentTarget.scrollTop); setFocused(null); }}>
+      onScroll={(event) => {
+        const nextTop = event.currentTarget.scrollTop;
+        setScrollTop(nextTop);
+        if (programmaticScrollRef.current !== null) {
+          const expected = programmaticScrollRef.current;
+          programmaticScrollRef.current = null;
+          if (Math.abs(nextTop - expected) <= 1) return;
+        }
+        setFocused(null);
+      }}>
       <div className="relative w-9" style={{ height: contentHeight }}>
-        {anchors.slice(first, end).map((anchor, offset) => {
+        {prompts.slice(first, end).map((anchor, offset) => {
           const index = first + offset;
           const distance = focused === null ? null : Math.abs(index - focused);
           const active = anchor.id === activeId;
           return <button key={anchor.id} type="button" data-prompt-index={index}
+            tabIndex={index === tabStopIndex ? 0 : -1}
             aria-label={t("thread.promptNavigator.jumpTo", { label: anchor.label })}
             aria-current={active ? "location" : undefined}
             onClick={() => onJumpToPrompt(anchor.id)}
             onFocus={() => { inside.current = true; setFocused(index); }}
-            onBlur={() => { inside.current = false; setFocused(null); }}
+            onBlur={(event) => {
+              if (frameRef.current?.contains(event.relatedTarget as Node | null)) return;
+              inside.current = false;
+              setFocused(null);
+            }}
             onPointerEnter={() => setFocused(index)}
             onPointerLeave={() => setFocused(null)}
             onKeyDown={(event) => {
-              const next = { ArrowUp: index - 1, ArrowDown: index + 1, Home: 0, End: anchors.length - 1 }[event.key];
+              const next = { ArrowUp: index - 1, ArrowDown: index + 1, Home: 0, End: prompts.length - 1 }[event.key];
               if (next !== undefined) { event.preventDefault(); moveFocus(next); }
             }}
             className="absolute left-0 h-4 w-9 -translate-y-1/2 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
@@ -212,5 +234,5 @@ export const PromptRail = memo(function PromptRail({ messages, prompts, onJumpTo
         </div> : null}
       </div>
     ) : null}
-  </div>;
+  </nav>;
 });

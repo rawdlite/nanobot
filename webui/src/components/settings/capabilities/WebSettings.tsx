@@ -16,6 +16,7 @@ import {
   StatusPill,
 } from "@/components/settings/shared/SettingsControls";
 import { AnimatedPresencePanel, BlurMorph } from "@/components/ui/motion-primitives";
+import { LocalToastViewport, PersistentToast } from "@/components/ui/toast";
 import { ToggleButton } from "@/components/ui/toggle-button";
 import type {
   NanobotFeatureInfo,
@@ -52,21 +53,34 @@ export function webSearchProviderAcceptsApiKey(provider?: WebSearchProviderOptio
   return provider?.credential === "api_key" || provider?.credential === "optional_api_key";
 }
 
-export function webSearchProviderRequiresApiKey(provider?: WebSearchProviderOption): boolean {
+function webSearchProviderRequiresApiKey(provider?: WebSearchProviderOption): boolean {
   return provider?.credential === "api_key";
 }
 
-export function webSearchDraftState(settings: SettingsPayload, form: WebSearchSettingsUpdate) {
+export function webSearchNumbersValid(settings: SettingsPayload, form: WebSearchSettingsUpdate): boolean {
+  const maxResults = form.maxResults ?? settings.web_search.max_results;
+  const timeout = form.timeout ?? settings.web_search.timeout;
+  return Number.isFinite(maxResults) && maxResults >= 1 && maxResults <= 10 &&
+    Number.isFinite(timeout) && timeout >= 1 && timeout <= 120;
+}
+
+export function webSearchDraftState(
+  settings: SettingsPayload,
+  form: WebSearchSettingsUpdate,
+  keyEditing = false,
+) {
   const provider = settings.web_search.providers.find((row) => row.name === form.provider);
   const apiKey = form.apiKey?.trim() ?? "";
   const baseUrl = form.baseUrl?.trim() ?? "";
   const hasExistingSecret = webSearchProviderAcceptsApiKey(provider) &&
     form.provider === settings.web_search.provider && Boolean(settings.web_search.api_key_hint);
+  const clearingOptionalKey = keyEditing && provider?.credential === "optional_api_key" && hasExistingSecret && apiKey.length === 0;
   const jinaReaderDirty = (form.useJinaReader ?? settings.web.fetch.use_jina_reader) !== settings.web.fetch.use_jina_reader;
   return {
     hasExistingSecret,
+    clearingOptionalKey,
     jinaReaderDirty,
-    dirty: form.provider !== settings.web_search.provider || apiKey.length > 0 ||
+    dirty: form.provider !== settings.web_search.provider || apiKey.length > 0 || clearingOptionalKey ||
       baseUrl !== (settings.web_search.base_url ?? "") || form.maxResults !== settings.web_search.max_results ||
       form.timeout !== settings.web_search.timeout || jinaReaderDirty,
     missingCredential: webSearchProviderRequiresApiKey(provider) ? !apiKey && !hasExistingSecret
@@ -76,6 +90,7 @@ export function webSearchDraftState(settings: SettingsPayload, form: WebSearchSe
 
 export function WebSettings({
   embedded = false,
+  advancedOpenSignal,
   editCompletion,
   error,
   enabled = true,
@@ -100,6 +115,7 @@ export function WebSettings({
   children,
 }: {
   embedded?: boolean;
+  advancedOpenSignal?: number;
   editCompletion?: EditCompletion;
   error?: string;
   enabled?: boolean;
@@ -128,10 +144,16 @@ export function WebSettings({
   const selectedProvider =
     settings.web_search.providers.find((provider) => provider.name === form.provider) ??
     settings.web_search.providers[0];
-  const { hasExistingSecret, dirty, jinaReaderDirty, missingCredential } = webSearchDraftState(settings, form);
+  const { hasExistingSecret, dirty, jinaReaderDirty, missingCredential } = webSearchDraftState(settings, form, keyEditing);
+  const numbersValid = webSearchNumbersValid(settings, form);
   const effectiveJinaReader = form.useJinaReader ?? settings.web.fetch.use_jina_reader;
 
-  const localEdits = useEditCompletion(form, dirty, onSave, !editCompletion && !missingCredential && (form.provider !== "olostep" || olostepFeature?.installed === true));
+  const localEdits = useEditCompletion(
+    [form, keyEditing],
+    dirty,
+    onSave,
+    !editCompletion && !missingCredential && numbersValid && (form.provider !== "olostep" || olostepFeature?.installed === true),
+  );
   const edits = editCompletion ?? localEdits;
   const credentialKind = selectedProvider?.credential === "none"
     ? "none"
@@ -158,13 +180,15 @@ export function WebSettings({
             />
           </div>
         </AnimatedPresencePanel>
-        <AnimatedPresencePanel open={Boolean(capabilityError)}>
-          <p className="mb-3 text-[12px] text-destructive">{capabilityError}</p>
-        </AnimatedPresencePanel>
+        {capabilityError ? (
+          <LocalToastViewport surface="catalog">
+            <PersistentToast tone="error" message={capabilityError} />
+          </LocalToastViewport>
+        ) : null}
         </div>
         <SettingsGroup>
           <div hidden={!embedded && !enabled} className="space-y-1">
-          <SettingsRow title={t("settings.byok.webSearch.provider")}>
+          <SettingsRow targetId="web:provider" title={t("settings.byok.webSearch.provider")}>
             <ProviderPicker
               providers={settings.web_search.providers}
               value={form.provider}
@@ -176,21 +200,25 @@ export function WebSettings({
 
           <BlurMorph contentKey={credentialKind} variant="block">
             {credentialKind === "none" ? (
-              <SettingsRow title={t("settings.byok.webSearch.credentials")}>
+              <SettingsRow targetId="web:credentials" title={t("settings.byok.webSearch.credentials")}>
                 <StatusPill tone="success">{t("settings.byok.webSearch.noCredentialRequired")}</StatusPill>
               </SettingsRow>
             ) : credentialKind === "api_key" ? (
               <SettingsRow
+                targetId="web:credentials"
                 title={t("settings.byok.apiKey")}
                 description={t("settings.byok.webSearch.apiKeyHelp")}
               >
                 <ApiKeyField aria-label={t("settings.byok.apiKey")} className="w-full" value={form.apiKey ?? ""} visible={keyVisible}
-                  hint={hasExistingSecret ? settings.web_search.api_key_hint : undefined}
+                  hint={hasExistingSecret && (!keyEditing || selectedProvider?.credential !== "optional_api_key")
+                    ? settings.web_search.api_key_hint : undefined}
                   onChange={(apiKey) => onChangeForm((prev) => ({ ...prev, apiKey }))}
-                  onToggle={onToggleKey} onEdit={hasExistingSecret && !keyEditing ? onToggleKeyEditing : undefined} />
+                  onToggle={onToggleKey}
+                  onEdit={hasExistingSecret && !keyEditing ? () => { edits.hold(); onToggleKeyEditing(); } : undefined} />
               </SettingsRow>
             ) : credentialKind === "base_url" ? (
               <SettingsRow
+                targetId="web:credentials"
                 title={t("settings.byok.webSearch.baseUrl")}
                 description={t("settings.byok.webSearch.baseUrlHelp")}
               >
@@ -205,8 +233,8 @@ export function WebSettings({
               </SettingsRow>
             ) : null}
           </BlurMorph>
-          <SettingsAdvancedOptions>
-          <SettingsRow title={tx("settings.rows.maxResults", "Max results")}>
+          <SettingsAdvancedOptions openSignal={advancedOpenSignal}>
+          <SettingsRow targetId="web:max-results" title={tx("settings.rows.maxResults", "Max results")}>
             <NumberInput
               value={form.maxResults ?? settings.web_search.max_results}
               min={1}
@@ -214,7 +242,7 @@ export function WebSettings({
               onChange={(maxResults) => onChangeForm((prev) => ({ ...prev, maxResults }))}
             />
           </SettingsRow>
-          <SettingsRow title={tx("settings.rows.timeout", "Timeout")}>
+          <SettingsRow targetId="web:timeout" title={tx("settings.rows.timeout", "Timeout")}>
             <NumberInput
               value={form.timeout ?? settings.web_search.timeout}
               min={1}
@@ -224,6 +252,7 @@ export function WebSettings({
             />
           </SettingsRow>
           <SettingsRow
+            targetId="web:jina-reader"
             title={tx("settings.rows.jinaReader", "Jina reader")}
             description={tx("settings.help.jinaReader", "Use Jina Reader to read web pages when available.")}
           >
@@ -244,17 +273,19 @@ export function WebSettings({
             dirty={dirty}
             saving={saving}
             pendingRestart={!embedded && requiresRestartPending}
-            disabled={missingCredential}
+            disabled={missingCredential || !numbersValid}
             message={
               missingCredential
                 ? t("settings.byok.webSearch.missingCredential")
-                : error || (!embedded && requiresRestartPending && !dirty
-                  ? tx("settings.status.savedRestartApply", "Changes take effect after restart")
-                  : jinaReaderDirty
-                    ? tx("settings.status.restartAfterSaving", "Save changes, then restart nanobot to apply them.")
-                    : dirty
-                      ? t("settings.byok.webSearch.saveHint")
-                      : undefined)
+                : error || (!numbersValid
+                  ? undefined
+                  : !embedded && requiresRestartPending && !dirty
+                    ? tx("settings.status.savedRestartApply", "Changes take effect after restart")
+                    : jinaReaderDirty
+                      ? tx("settings.status.restartAfterSaving", "Save changes, then restart nanobot to apply them.")
+                      : dirty
+                        ? t("settings.byok.webSearch.saveHint")
+                        : undefined)
             }
             onSave={onSave}
             onRestart={onRestart}

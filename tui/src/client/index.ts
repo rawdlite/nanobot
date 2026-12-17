@@ -1,4 +1,5 @@
 export {
+  applySidebarState,
   decodeSettingsPayload,
   fetchAvailableSkills,
   fetchChannelFeatures,
@@ -6,18 +7,16 @@ export {
   fetchMentionCandidates,
   fetchProviderModels,
   fetchRuntimeControls,
+  fetchSessionCatalog,
   fetchSessionContext,
   fetchSessionUsage,
-  fetchSessions,
   fetchSettingsSnapshot,
   fetchSlashCommands,
 } from "./api"
 export {
-  GatewayConnectionError,
   connectionEndpoint,
   fetchGatewayConnection,
   fetchGatewayHealth,
-  sanitizeConnectionFailure,
 } from "./connection"
 export { NanobotClient } from "./nanobot-client"
 export { editSourceId } from "./validation"
@@ -47,12 +46,14 @@ export type {
   ProviderModelsResult,
   RecoveryState,
   RetryStatus,
+  SessionCatalog,
   SessionContextSnapshot,
   SessionSummary,
   SessionUsageSnapshot,
   SettingsModelPreset,
   SettingsPayloadSnapshot,
   SettingsProvider,
+  SidebarStatePayload,
   SkillCandidate,
   SlashCommand,
   SlashCommandLifecycle,

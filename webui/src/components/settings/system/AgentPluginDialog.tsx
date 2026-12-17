@@ -15,6 +15,7 @@ import {
   AppsDialogHeader,
   AppsDialogTabBadge,
 } from "@/components/settings/system/apps-dialog-primitives";
+import { hasActionKey } from "@/components/settings/system/systemSettingsHelpers";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { LoadingRing } from "@/components/ui/loading-ring";
@@ -24,6 +25,7 @@ import { SegmentedControl } from "@/components/ui/segmented-control";
 import { LocalToastViewport } from "@/components/ui/toast";
 import type { AgentPluginSkillInfo, McpPresetInfo } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { Scrollbar } from "@/components/ui/scrollbar";
 
 type AgentPluginTab = "overview" | "skills";
 
@@ -48,7 +50,7 @@ export function AgentPluginDialog({
   const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
   const enabled = Boolean(plugin.enabled);
   const action = enabled ? "disable" : "enable";
-  const busy = actionKey === `${action}:${plugin.name}`;
+  const busy = hasActionKey(actionKey, `${action}:${plugin.name}`);
   const statusLabel = t(enabled ? "settings.values.enabled" : "settings.values.disabled");
   const statusTone = enabled ? "success" : "neutral";
   const description = plugin.description || plugin.note || plugin.display_name;
@@ -125,9 +127,8 @@ export function AgentPluginDialog({
               onChange={setTab}
               mode="tabs"
               ariaLabel={tx("settings.apps.pluginTabs", "Agent Plugin sections")}
-              className="w-full bg-foreground/[0.055] p-1 dark:bg-white/[0.06]"
+              className="w-full"
               itemClassName="flex-1 py-1.5 text-[13px] font-medium"
-              indicatorClassName="dark:bg-white/[0.14] dark:ring-white/[0.1] dark:shadow-[0_1px_2px_rgb(0_0_0/0.25)]"
             />
           ) : null}
         </AppsDialogHeader>
@@ -139,9 +140,10 @@ export function AgentPluginDialog({
             "min-h-0 flex-1 px-5 sm:px-6",
             skillsPinnedLayout
               ? "flex flex-col overflow-hidden py-4 [&>div]:flex [&>div]:min-h-0 [&>div]:flex-1 [&>div]:flex-col"
-              : "overflow-y-auto overscroll-contain py-4 inset-scrollbar",
+              : "overflow-y-auto overscroll-contain py-4",
           )}
         >
+          {!skillsPinnedLayout && <Scrollbar />}
           {hasSkillsTab ? (
             <SlideSwap
               contentKey={activeTab}
@@ -407,7 +409,7 @@ function PluginSkillsPanel({
           }}
           aria-label={tx("settings.apps.searchPluginSkills", "Search skills")}
           placeholder={tx("settings.apps.searchPluginSkills", "Search skills")}
-          className="h-9 rounded-control border-foreground/[0.09] bg-background/85 text-[13px] shadow-[0_1px_2px_hsl(var(--foreground)/0.03)] transition-colors hover:border-foreground/15 focus-visible:border-foreground/25 dark:border-white/[0.1] dark:bg-background/45 dark:hover:border-white/[0.18]"
+          className="h-9 rounded-control border-foreground/[0.09] bg-background/85 text-[13px] transition-colors hover:border-foreground/15 focus-visible:border-foreground/25 dark:border-white/[0.1] dark:bg-background/45 dark:hover:border-white/[0.18]"
         />
       </div>
 
@@ -443,7 +445,8 @@ function PluginSkillsPanel({
 
         <SearchSummary query={search.query} pending={search.pending} count={filteredSkills.length} />
 
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain inset-scrollbar">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          <Scrollbar compact />
           {filteredSkills.length ? (
             filteredSkills.map((skill) => (
               <div

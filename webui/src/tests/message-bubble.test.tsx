@@ -267,7 +267,7 @@ describe("MessageBubble", () => {
 
   it("keeps untimed source details accessible and explains fallback badges on focus and click", async () => {
     for (const entry of [
-      { name: "Review schedule", detail: "Triggered automatically", source: { kind: "cron", label: "Review schedule" } as const, responseSources: undefined },
+      { name: "Review schedule", detail: "trigger", source: { kind: "cron", label: "Review schedule" } as const, responseSources: undefined },
       {
         name: "This reply switched to a fallback model, answered by grok.", detail: "grok", source: undefined,
         responseSources: [{ provider: "xai", model: "grok-4.5", preset: "grok", fallback: true }],
@@ -499,6 +499,15 @@ describe("MessageBubble", () => {
     expect(tooltip).toHaveTextContent("Message too large");
     expect(tooltip).toHaveTextContent("The server rejected your last message because it exceeded the size limit.");
     expect(screen.getByRole("alert")).toHaveClass("sr-only");
+
+    fireEvent.click(failedStatus);
+    const dialog = await screen.findByRole("dialog", { name: "Message too large" });
+    expect(dialog).toHaveTextContent("Message too large");
+    expect(dialog).toHaveTextContent("The server rejected your last message because it exceeded the size limit.");
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Message too large" })).not.toBeInTheDocument());
   });
 
   it("highlights slash commands, shell prefixes, and skill references while leaving invalid tokens plain", () => {
@@ -851,9 +860,8 @@ describe("MessageBubble", () => {
       }} />,
     );
     const cronTime = screen.getByRole("time");
-    const automation = screen.getByText("Triggered automatically drink water");
+    const automation = screen.getByText("trigger drink water");
     expect(cronTime).toHaveTextContent(formatMessageEndTime(completedAt));
-    expect(automation).toHaveTextContent("Triggered automatically drink water");
     expect(cronTime.compareDocumentPosition(automation) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     cleanup();
 
@@ -881,11 +889,14 @@ describe("MessageBubble", () => {
     expect(screen.getByRole("button", { name: "Copy" })).toBeVisible();
     cleanup();
 
-    const intermediate: UIMessage = { id: "a-intermediate", role: "assistant", content: "I will keep working.", createdAt: Date.now() };
+    const intermediate: UIMessage = { ...stableMessage, answerClosed: true };
     const turnView = render(<ThreadMessages messages={[intermediate]} isStreaming />);
-    expect(screen.getByText(intermediate.content)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+    const continuation = { ...stableMessage, id: "next", content: "More text" };
+    turnView.rerender(<ThreadMessages messages={[intermediate, continuation]} isStreaming />);
+    expect(screen.getByText(continuation.content)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
-    turnView.rerender(<ThreadMessages messages={[intermediate]} />);
+    turnView.rerender(<ThreadMessages messages={[intermediate, { ...continuation, answerClosed: true }]} isStreaming />);
     expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
   });
 

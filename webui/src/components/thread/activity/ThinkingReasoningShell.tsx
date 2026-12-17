@@ -1,14 +1,36 @@
 import "./activity-shell.css";
 
-import { useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { ChevronRight } from "@/icons";
 
+import { RollingNumber } from "@/components/ui/motion-primitives";
 import { cn } from "@/lib/utils";
 import { DiffViewportContext } from "./DiffViewportContext";
 import { TrajectoryMiniGraph } from "./TrajectoryMiniGraph";
 import { TrajectoryScrollRail, type TrajectoryMinimapMarker } from "./TrajectoryScrollRail";
 
 export type ThinkingReasoningStatus = "active" | "done" | "stopped" | "error";
+
+export interface ThinkingReasoningHeaderSnapshot {
+  label: string;
+  elapsed?: { text: string; ms: number };
+  accessibleLabel?: string;
+  announcement?: string;
+  summary?: ReactNode;
+}
+
+const EMPTY_MINIMAP_MARKERS: TrajectoryMinimapMarker[] = [];
 
 interface ThinkingReasoningShellProps {
   active: boolean;
@@ -17,9 +39,11 @@ interface ThinkingReasoningShellProps {
   hasEdits?: boolean;
   expanded: boolean;
   collapseLabel?: string;
-  label: string;
+  label?: string;
   accessibleLabel?: string;
   summary?: ReactNode;
+  resolveHeader?: (nowMs: number) => ThinkingReasoningHeaderSnapshot;
+  clockActive?: boolean;
   alwaysShowSummary?: boolean;
   preview?: ReactNode;
   compactPreview?: boolean;
@@ -30,7 +54,7 @@ interface ThinkingReasoningShellProps {
   onToggle: () => void;
 }
 
-export function ThinkingReasoningShell({
+export const ThinkingReasoningShell = memo(function ThinkingReasoningShell({
   active,
   status: providedStatus,
   hasBranches = false,
@@ -40,6 +64,8 @@ export function ThinkingReasoningShell({
   label,
   accessibleLabel,
   summary,
+  resolveHeader,
+  clockActive = false,
   alwaysShowSummary = false,
   preview,
   compactPreview = false,
@@ -74,6 +100,12 @@ export function ThinkingReasoningShell({
   const scrollRafRef = useRef<number | null>(null);
   const scrollLastTsRef = useRef<number>(0);
   const triggerFollowRef = useRef<(() => void) | null>(null);
+  const userScrollPauseRef = useRef<(() => void) | null>(null);
+  const railDraggingRef = useRef(false);
+  const onRailUserScroll = useCallback(() => userScrollPauseRef.current?.(), []);
+  const onRailDraggingChange = useCallback((nextDragging: boolean) => {
+    railDraggingRef.current = nextDragging;
+  }, []);
   if (expanded && !hasExpanded) setHasExpanded(true);
 
   const status: ThinkingReasoningStatus = providedStatus ?? (active ? "active" : "done");
@@ -171,6 +203,13 @@ export function ThinkingReasoningShell({
       programmaticScrollTopRef.current = null;
     };
 
+    const handleRailUserScroll = () => {
+      followBottomRef.current = false;
+      pinOnceOnCompletionRef.current = false;
+      handleUserInterrupt();
+    };
+    userScrollPauseRef.current = handleRailUserScroll;
+
     const handleWheel = (event: WheelEvent) => {
       if (event.deltaY < 0) {
         followBottomRef.current = false;
@@ -191,7 +230,7 @@ export function ThinkingReasoningShell({
         }
       }
       const distFromBottom = scrollHeight - clientHeight - scrollTop;
-      if (distFromBottom <= STICKY_BOTTOM_THRESHOLD_PX) {
+      if (!railDraggingRef.current && distFromBottom <= STICKY_BOTTOM_THRESHOLD_PX) {
         followBottomRef.current = true;
       } else if (scrollTop < lastScrollTopRef.current - 1) {
         followBottomRef.current = false;
@@ -211,6 +250,8 @@ export function ThinkingReasoningShell({
     scrollNode.addEventListener("touchstart", handleUserInterrupt, { passive: true });
     return () => {
       triggerFollowRef.current = null;
+      userScrollPauseRef.current = null;
+      railDraggingRef.current = false;
       cancelGlide();
       observer?.disconnect();
       scrollNode.removeEventListener("scroll", handleScroll);
@@ -242,62 +283,6 @@ export function ThinkingReasoningShell({
   const hasScrollOverflow = scrollNode !== null
     && scrollMetrics.scrollHeight > scrollMetrics.clientHeight + 2;
 
-  const headerClassName = cn(
-    "group/activity-trigger touch-target inline-flex h-7 min-w-0 max-w-full items-center gap-2 rounded-compact px-1.5",
-    compactPreview && "col-start-1 row-start-1",
-  );
-  const labelClassName = "min-w-0 overflow-clip text-ellipsis whitespace-nowrap text-[12.5px] font-medium leading-4 tracking-[-0.005em] tabular-nums";
-
-  const headerLabel = (
-    <span
-      data-sheen-text={active ? label : undefined}
-      className={cn(
-        labelClassName,
-        "transition-colors duration-150",
-        status === "error"
-          ? "text-destructive/85"
-          : status === "stopped"
-            ? "text-[var(--traj-stopped)]"
-            : expanded
-              ? "text-foreground/80 group-hover/activity-trigger:text-foreground"
-              : "text-muted-foreground group-hover/activity-trigger:text-foreground",
-        active && "streaming-text-sheen",
-      )}
-    >
-      {label}
-    </span>
-  );
-
-  const showSummary = !compactPreview && Boolean(summary) && (alwaysShowSummary || (!active && !expanded));
-
-  const headerContent = (
-    <>
-      <TrajectoryMiniGraph status={status} hasBranches={hasBranches} hasEdits={hasEdits} />
-      {!compactPreview ? (
-        <span className="inline-flex min-w-0 items-baseline gap-2">
-          {headerLabel}
-          {showSummary ? (
-            <span className="inline-flex min-w-0 items-baseline gap-2 overflow-clip whitespace-nowrap text-[12px] font-normal leading-4 text-muted-foreground/75 transition-colors duration-150 group-hover/activity-trigger:text-muted-foreground">
-              {summary}
-            </span>
-          ) : null}
-        </span>
-      ) : null}
-      {!compactPreview && hasDetails && !preview ? (
-        <ChevronRight
-          aria-hidden
-          className={cn(
-            "h-3 w-3 shrink-0 text-muted-foreground/50 transition-transform duration-200 ease-out motion-reduce:transition-none",
-            "group-hover/activity-trigger:text-foreground/80",
-            expanded && "rotate-90 text-foreground/70",
-          )}
-        />
-      ) : null}
-    </>
-  );
-
-  const resolvedAriaLabel = accessibleLabel ?? label;
-
   return (
     <div
       className="activity-shell flex w-full animate-in flex-col fade-in duration-300 motion-reduce:animate-none"
@@ -309,34 +294,25 @@ export function ThinkingReasoningShell({
           compactPreview ? "grid grid-cols-1" : "flex gap-2",
         )}
       >
-        {hasDetails ? (
-          <button
-            type="button"
-            data-thread-disclosure=""
-            data-expanded={expanded || undefined}
-            className={cn(
-              "activity-shell-trigger",
-              headerClassName,
-              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            )}
-            onClick={onToggle}
-            aria-expanded={expanded}
-            aria-controls={contentId}
-            aria-label={expanded && collapseLabel ? `${resolvedAriaLabel}, ${collapseLabel}` : resolvedAriaLabel}
-            aria-live={active ? "polite" : undefined}
-          >
-            {headerContent}
-          </button>
-        ) : (
-          <div
-            className={headerClassName}
-            role="status"
-            aria-label={resolvedAriaLabel}
-            aria-live={active ? "polite" : undefined}
-          >
-            {headerContent}
-          </div>
-        )}
+        <ThinkingReasoningHeaderTrigger
+          active={active}
+          status={status}
+          hasBranches={hasBranches}
+          hasEdits={hasEdits}
+          expanded={expanded}
+          collapseLabel={collapseLabel}
+          label={label}
+          accessibleLabel={accessibleLabel}
+          summary={summary}
+          resolveHeader={resolveHeader}
+          clockActive={clockActive}
+          alwaysShowSummary={alwaysShowSummary}
+          compactPreview={compactPreview}
+          hasDetails={hasDetails}
+          hasPreview={Boolean(preview)}
+          contentId={contentId}
+          onToggle={onToggle}
+        />
         {preview ? (
           <>
             {!compactPreview ? (
@@ -385,7 +361,9 @@ export function ThinkingReasoningShell({
                 scrollTop={scrollMetrics.scrollTop}
                 scrollHeight={scrollMetrics.scrollHeight}
                 clientHeight={scrollMetrics.clientHeight}
-                markers={minimapMarkers ?? []}
+                markers={minimapMarkers ?? EMPTY_MINIMAP_MARKERS}
+                onUserScroll={onRailUserScroll}
+                onDraggingChange={onRailDraggingChange}
               />
             ) : null}
           </div>
@@ -397,4 +375,174 @@ export function ThinkingReasoningShell({
       ) : null}
     </div>
   );
+});
+
+interface ThinkingReasoningHeaderTriggerProps {
+  active: boolean;
+  status: ThinkingReasoningStatus;
+  hasBranches: boolean;
+  hasEdits: boolean;
+  expanded: boolean;
+  collapseLabel?: string;
+  label?: string;
+  accessibleLabel?: string;
+  summary?: ReactNode;
+  resolveHeader?: (nowMs: number) => ThinkingReasoningHeaderSnapshot;
+  clockActive: boolean;
+  alwaysShowSummary: boolean;
+  compactPreview: boolean;
+  hasDetails: boolean;
+  hasPreview: boolean;
+  contentId: string;
+  onToggle: () => void;
 }
+
+const ThinkingReasoningHeaderTrigger = memo(function ThinkingReasoningHeaderTrigger({
+  active,
+  status,
+  hasBranches,
+  hasEdits,
+  expanded,
+  collapseLabel,
+  label,
+  accessibleLabel,
+  summary,
+  resolveHeader,
+  clockActive,
+  alwaysShowSummary,
+  compactPreview,
+  hasDetails,
+  hasPreview,
+  contentId,
+  onToggle,
+}: ThinkingReasoningHeaderTriggerProps) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!clockActive) return undefined;
+    setNow(Date.now());
+    const interval = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(interval);
+  }, [clockActive]);
+
+  const resolvedHeader = resolveHeader ? resolveHeader(now) : undefined;
+  const resolvedLabel = resolvedHeader ? resolvedHeader.label : (label ?? "");
+  const resolvedAccessibleLabel = resolvedHeader ? resolvedHeader.accessibleLabel : accessibleLabel;
+  const resolvedSummary = resolvedHeader ? resolvedHeader.summary : summary;
+  const elapsed = resolvedHeader?.elapsed;
+  const liveAnnouncement = active ? (resolvedHeader?.announcement ?? resolvedLabel) : "";
+  const prevAnnouncementRef = useRef(liveAnnouncement);
+  const [announcedStatus, setAnnouncedStatus] = useState("");
+
+  useEffect(() => {
+    if (!active) {
+      prevAnnouncementRef.current = "";
+      setAnnouncedStatus("");
+      return;
+    }
+    if (liveAnnouncement && liveAnnouncement !== prevAnnouncementRef.current) {
+      prevAnnouncementRef.current = liveAnnouncement;
+      setAnnouncedStatus(liveAnnouncement);
+    }
+  }, [active, liveAnnouncement]);
+
+  const headerClassName = cn(
+    "group/activity-trigger touch-target inline-flex h-7 min-w-0 max-w-full items-center gap-2 rounded-compact px-1.5",
+    compactPreview && "col-start-1 row-start-1",
+  );
+  const labelTone = cn(
+    "transition-colors duration-150",
+    status === "error"
+      ? "text-destructive/85"
+      : status === "stopped"
+        ? "text-[var(--traj-stopped)]"
+        : expanded && !active
+          ? "text-foreground/80 group-hover/activity-trigger:text-foreground"
+          : "text-muted-foreground group-hover/activity-trigger:text-foreground",
+  );
+
+  const headerLabel = (
+    <span className="min-w-0 overflow-clip text-ellipsis whitespace-nowrap text-[12.5px] font-medium leading-4 tracking-[-0.005em] tabular-nums">
+      <span
+        data-sheen-text={active ? resolvedLabel : undefined}
+        className={cn("inline-block max-w-full truncate align-bottom", labelTone, active && "streaming-text-sheen")}
+      >
+        {resolvedLabel}
+      </span>
+      {elapsed && <> <RollingNumber className={labelTone} value={elapsed.text} numericValue={elapsed.ms} /></>}
+    </span>
+  );
+
+  const showSummary = !compactPreview && Boolean(resolvedSummary) && (alwaysShowSummary || (!active && !expanded));
+
+  const headerContent = (
+    <>
+      <TrajectoryMiniGraph status={status} hasBranches={hasBranches} hasEdits={hasEdits} />
+      {!compactPreview ? (
+        <span className="inline-flex min-w-0 items-baseline gap-2">
+          {headerLabel}
+          {showSummary ? (
+            <span className="inline-flex min-w-0 items-baseline gap-2 overflow-clip whitespace-nowrap text-[12px] font-normal leading-4 text-muted-foreground/75 transition-colors duration-150 group-hover/activity-trigger:text-muted-foreground">
+              {resolvedSummary}
+            </span>
+          ) : null}
+        </span>
+      ) : null}
+      {!compactPreview && hasDetails && !hasPreview ? (
+        <ChevronRight
+          aria-hidden
+          className={cn(
+            "h-3 w-3 shrink-0 text-muted-foreground/50 transition-transform duration-200 ease-out motion-reduce:transition-none",
+            "group-hover/activity-trigger:text-foreground/80",
+            expanded && "rotate-90 text-foreground/70",
+          )}
+        />
+      ) : null}
+    </>
+  );
+
+  const resolvedAriaLabel = resolvedAccessibleLabel ?? (elapsed ? `${resolvedLabel} ${elapsed.text}` : resolvedLabel);
+  const liveRegion = (
+    <span className="sr-only" aria-live="polite" aria-atomic="true">
+      {announcedStatus}
+    </span>
+  );
+
+  if (hasDetails) {
+    return (
+      <>
+        <button
+          type="button"
+          data-thread-disclosure=""
+          data-expanded={expanded || undefined}
+          className={cn(
+            "activity-shell-trigger",
+            headerClassName,
+            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          )}
+          onClick={onToggle}
+          aria-expanded={expanded}
+          aria-controls={contentId}
+          aria-label={expanded && collapseLabel ? `${resolvedAriaLabel}, ${collapseLabel}` : resolvedAriaLabel}
+        >
+          {headerContent}
+        </button>
+        {liveRegion}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <div
+        className={headerClassName}
+        role="status"
+        aria-live="off"
+        aria-label={resolvedAriaLabel}
+      >
+        {headerContent}
+      </div>
+      {liveRegion}
+    </>
+  );
+});

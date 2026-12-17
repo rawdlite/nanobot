@@ -1,5 +1,17 @@
+[data-toast-viewport] {
+  --toast-top: calc(0.75rem + env(safe-area-inset-top));
+  top: max(var(--toast-top), var(--toast-host-top, 0px));
+}
+
+/* Body portals need the same visual viewport offset as the 3rem workspace bar. */
+:where(body:has([data-workspace-topbar="mobile"])) > [data-toast-viewport] {
+  --toast-top: calc(var(--app-viewport-top, 0px) + 3.75rem + env(safe-area-inset-top));
+}
+
+.native-host [data-toast-viewport] { --toast-top: 3rem; }
+
 .toast-card {
-  border: 1px solid var(--liquid-glass-edge);
+  border: 1px solid transparent;
   border-radius: var(--radius-pill);
   background: var(--liquid-glass-panel-bg);
   -webkit-backdrop-filter: blur(var(--liquid-glass-blur)) brightness(var(--liquid-glass-gain)) saturate(var(--liquid-glass-saturate));
@@ -34,6 +46,9 @@
   .toast-card[data-toast-timed="false"] :is([aria-haspopup], .toast-recovery-actions) {
     margin-inline-start: auto;
   }
+  .toast-card[data-toast-timed="false"] .toast-actions-divider {
+    display: none;
+  }
 }
 
 @media (max-width: 32rem) {
@@ -46,6 +61,16 @@
   }
   .toast-card[data-toast-timed="false"] :is([aria-haspopup], .toast-recovery-actions) {
     margin-inline-start: auto;
+  }
+  .toast-card[data-toast-timed="false"] .toast-actions-divider {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .toast-card button {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
   }
 }
 
@@ -67,21 +92,6 @@
 .toast-card[data-toast-timed="true"]:dir(rtl)::before {
   --toast-sweep-direction: to left;
   animation-direction: reverse;
-}
-
-.toast-card[data-toast-tone="pending"][data-toast-has-action="true"]::after {
-  content: "";
-  position: absolute;
-  z-index: -2;
-  inset-inline: 1rem;
-  top: calc(100% - 1px);
-  height: 4px;
-  border-radius: 0 0 var(--radius-pill) var(--radius-pill);
-  border: 1px solid var(--liquid-glass-edge);
-  border-top: 0;
-  background: var(--liquid-glass-panel-bg);
-  opacity: 0.6;
-  pointer-events: none;
 }
 
 @keyframes toast-shadow-sweep {

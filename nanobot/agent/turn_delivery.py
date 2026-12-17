@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
-from nanobot.bus.delivery import DeliveryRequest
+from nanobot.agent.context_governance import ContextWindowExceededError
+from nanobot.agent.memory import ArchiveBudgetError
+from nanobot.bus.delivery import DeliveryRequest, is_scheduled_result
 from nanobot.bus.events import InboundMessage, OutboundMessage
 from nanobot.bus.notification_delivery import notification_is_deliverable
 from nanobot.bus.outbound_events import (
@@ -43,6 +45,13 @@ if TYPE_CHECKING:
 
 TurnRoutePolicy = Callable[[InboundMessage, str, TurnRoute], TurnRoute]
 TurnRouteAdmission = Callable[[TurnRoute, str, str], Awaitable[TurnRoute]]
+
+
+def failure_notice_for_exception(exc: Exception) -> TurnFailureNotice:
+    """Classify rejected turns without exposing exception details to the caller."""
+    if isinstance(exc, (ContextWindowExceededError, ArchiveBudgetError)):
+        return TurnFailureNotice("model", "context_window_exceeded")
+    return TurnFailureNotice("internal")
 
 
 def _bind_events(
@@ -137,7 +146,9 @@ class TurnDeliveryFactory:
                 return EventSink()
             if not isinstance(metadata, dict):
                 return EventSink()
-            metadata = dict(cast(dict[str, Any], metadata))
+            # Scheduled chat bindings also use this snapshot. Idle notices must
+            # never inherit scheduled-only fields such as email force_send.
+            metadata = notification_metadata(channel, cast(dict[str, Any], metadata))
             if isinstance(saved_generation := saved_route.get("generation"), str):
                 metadata[HISTORY_GENERATION_METADATA_KEY] = saved_generation
         else:
@@ -156,7 +167,7 @@ class TurnDeliveryFactory:
     @staticmethod
     def input_route(msg: InboundMessage, session_key: str) -> TurnRoute:
         """Resolve the input's destination without acquiring a turn lifecycle owner."""
-        return input_route(msg.channel, msg.chat_id, msg.metadata, session_key)
+        return input_route(msg.channel, msg.chat_id, msg.metadata, session_key, scheduled=is_scheduled_result(msg.metadata))
 
 
 @dataclass
@@ -236,7 +247,7 @@ class TurnDelivery:
         self._routed_events = _bind_events(self.bus, self.route, self.session_key)
 
     def remember_session_route(self, session_metadata: dict[str, Any]) -> None:
-        """Keep only routing fields needed to deliver a later idle notification."""
+        """Remember the address for idle notices and explicit automation bindings."""
         if is_internal_session(self.session_key):
             session_metadata.pop("_compaction_route", None)
             return
@@ -246,7 +257,7 @@ class TurnDelivery:
         session_metadata["_compaction_route"] = {
             "channel": self.route.channel,
             "chat_id": self.route.chat_id,
-            "metadata": notification_metadata(self.route.channel, self.route.metadata),
+            "metadata": notification_metadata(self.route.channel, self.route.metadata, scheduled=True),
         }
         if generation := self.route.metadata.get(HISTORY_GENERATION_METADATA_KEY):
             session_metadata["_compaction_route"]["generation"] = generation
@@ -293,10 +304,10 @@ class TurnDelivery:
         failure_message: str | None = None,
     ) -> TurnFailureNotice | None:
         self._stop_reason = stop_reason
-        self._failure_message = failure_message
         if stop_reason in {"error", "empty_final_response"}:
             error_kind = failure_error_kind or (self._retry_status.error_kind if self._retry_status else None)
             self._failure = TurnFailureNotice("model", error_kind)
+            self._failure_message = None if error_kind == "context_window_exceeded" else failure_message
         else:
             self._failure = None
             self._failure_message = None
@@ -391,8 +402,9 @@ class TurnDelivery:
     async def cancelled(self) -> None:
         await self._publish_completion(outcome="cancelled")
 
-    async def fail(self, *, publish_completion: bool) -> None:
-        await self.complete(self.failure_response(TurnFailureNotice("internal")), publish_completion=publish_completion)
+    async def fail(self, exc: Exception, *, publish_completion: bool) -> None:
+        response = self.failure_response(failure_notice_for_exception(exc))
+        await self.complete(response, publish_completion=publish_completion)
 
     async def _publish_completion(
         self, *, outcome: str, channel: str | None = None, chat_id: str | None = None,

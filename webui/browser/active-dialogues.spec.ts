@@ -233,7 +233,7 @@ test("keeps a movable desktop list while switching conversations; mobile uses a 
   await expect(page.getByRole("textbox", { name: "Message input" })).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`${encodeURIComponent(channelKey)}$`));
   await expect.poll(() => commands).toEqual(expect.arrayContaining([
-    { type: "attach", chat_id: channelAlias },
+    { type: "attach", chat_id: channelAlias, include_streams: true },
     { type: "update_active_dialogue", key: channelKey, viewed: true, unread: false },
   ]));
   await expect(grip).toBeVisible();
@@ -489,6 +489,7 @@ test("combines Group by and Filter across dimensions with desktop cascading subm
 });
 
 test("keeps a cascading group submenu open along diagonal pointer paths across sibling groups", async ({ page }) => {
+  await page.clock.install();
   const future = Date.now() + 8 * 3600_000;
   const viewed = { running: false, viewed_until_ms: future };
   const seed: SeedSession[] = [
@@ -509,13 +510,23 @@ test("keeps a cascading group submenu open along diagonal pointer paths across s
 
   const sweepToBottom = async (expectedSide: "left" | "right", startXRatio: number) => {
     const rowBox = (await panel.getByRole("button", { name: /Beacon 5/ }).boundingBox())!;
-    await page.mouse.move(rowBox.x + rowBox.width * startXRatio, rowBox.y + rowBox.height / 2);
+    const from = { x: rowBox.x + rowBox.width * startXRatio, y: rowBox.y + rowBox.height / 2 };
+    await page.mouse.move(from.x, from.y);
     await expect(beaconMenu).toHaveAttribute("data-side", expectedSide);
     const bottomItem = beaconMenu.getByRole("button", { name: /Beacon bottom item/ });
     const bottomBox = (await bottomItem.boundingBox())!;
-    await page.mouse.move(bottomBox.x + bottomBox.width / 2, bottomBox.y + bottomBox.height / 2, { steps: 14 });
+    const to = { x: bottomBox.x + bottomBox.width / 2, y: bottomBox.y + bottomBox.height / 2 };
+    // A continuous sweep crosses sibling rows; runner latency must not turn it into a dwell.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 60_000));
+    for (let step = 1; step <= 14; step++) {
+      const t = step / 14;
+      await page.mouse.move(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+      await page.clock.runFor(32);
+    }
+    await page.clock.resume();
     await expect(beaconMenu).toBeVisible();
     await expect(page.getByTestId("active-dialogue-dimension-menu-project:/demo/cedar")).toHaveCount(0);
+    expect(await bottomItem.evaluate(item => item.matches(":hover"))).toBe(true);
     await bottomItem.click();
     await expect(page).toHaveURL(/topic-5$/);
   };
@@ -719,28 +730,32 @@ test("keeps pinned liquid glass above underlying pane text throughout session an
   await expect.poll(() => page.evaluate(() => document.documentElement.hasAttribute("data-shell-transition"))).toBe(false);
 
   await page.evaluate(() => {
+    const start = document.startViewTransition.bind(document);
     (window as unknown as Record<string, unknown>).__shellReady = new Promise<{
       animationName: string;
       viewTransitionName: string;
       opacity: number;
     }>((resolve) => {
-      document.addEventListener("animationstart", function onStart(event) {
-        const el = event.target;
-        if (!(el instanceof HTMLElement) || !el.matches("[data-workspace-stage]")) return;
-        document.removeEventListener("animationstart", onStart);
-        for (const anim of el.getAnimations()) {
-          anim.pause();
-          anim.currentTime = 150;
-        }
-        requestAnimationFrame(() => {
-          const style = getComputedStyle(el);
-          resolve({
-            animationName: style.animationName,
-            viewTransitionName: style.viewTransitionName,
-            opacity: Number(style.opacity),
+      document.startViewTransition = (cb) => {
+        const vt = start(cb);
+        document.startViewTransition = start;
+        void vt.ready.then(() => {
+          const el = document.querySelector<HTMLElement>("[data-workspace-stage]")!;
+          for (const anim of el.getAnimations()) {
+            anim.pause();
+            anim.currentTime = 150;
+          }
+          requestAnimationFrame(() => {
+            const style = getComputedStyle(el);
+            resolve({
+              animationName: style.animationName,
+              viewTransitionName: style.viewTransitionName,
+              opacity: Number(style.opacity),
+            });
           });
         });
-      });
+        return vt;
+      };
     });
   });
 

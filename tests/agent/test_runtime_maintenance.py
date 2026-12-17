@@ -4,14 +4,13 @@ import json
 import os
 import sys
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from nanobot.agent.runner import AgentRunResult
 from nanobot.agent.tools.context import current_request_context
 from nanobot.bus.events import InboundMessage
+from nanobot.bus.outbound_events import TurnFailureNotice
 from nanobot.bus.runtime_events import RuntimeModelChanged
 from nanobot.command.results import message_text
 from nanobot.cron.bound_runner import run_bound_cron_job
@@ -23,7 +22,6 @@ from nanobot.runtime_admission import RuntimeBusyError, RuntimeMaintenanceError
 from nanobot.session.sqlite_store import SessionConflictError
 from nanobot.triggers.local_runner import run_local_trigger_queue
 from nanobot.triggers.local_store import LocalTriggerStore
-from nanobot.utils.llm_runtime import LLMRuntime
 
 
 @asynccontextmanager
@@ -42,9 +40,7 @@ async def _make_agent(loop_factory):
 
 def message(content="hello", *, kind=None):
     metadata = {}
-    if kind == "cron":
-        metadata = {"_cron_trigger": {"job_id": "job", "run_id": "run"}}
-    elif kind == "trigger":
+    if kind == "trigger":
         metadata = {"_local_trigger": {"trigger_id": "trigger", "delivery_id": "delivery"}}
     return InboundMessage("cli", "user", "direct", content, metadata=metadata)
 
@@ -67,11 +63,8 @@ async def test_maintenance_admission_direct_turns_and_dispatch_ownership(loop_fa
                     await agent.process_direct("not accepted")
                 with pytest.raises(RuntimeMaintenanceError):
                     await agent.discard_session("cli:direct")
-                for kind in ("cron", "trigger"):
-                    with pytest.raises(RuntimeMaintenanceError):
-                        await agent.submit_automation_turn(message(kind=kind))
                 with pytest.raises(RuntimeMaintenanceError):
-                    await agent.subagents.spawn("not accepted")
+                    await agent.submit_automation_turn(message(kind="trigger"))
                 with pytest.raises(RuntimeMaintenanceError):
                     agent.schedule_background(background)
                 assert inspect.getcoroutinestate(background) == inspect.CORO_CLOSED
@@ -194,23 +187,24 @@ async def test_maintenance_admission_direct_turns_and_dispatch_ownership(loop_fa
 
     # 4. Rejected input keeps failure delivery owned
     async with _make_agent(loop_factory) as agent:
-        entered, release = asyncio.Event(), asyncio.Event()
+        notice = asyncio.get_running_loop().create_future()
+        release = asyncio.Event()
 
         async def reject(msg):
             raise SessionConflictError("session changed before admission")
 
-        async def fail(**kwargs):
-            entered.set()
+        async def hold_delivery(msg):
+            notice.set_result(msg.event)
             await release.wait()
 
         with monkeypatch.context() as mp:
             mp.setattr(agent, "_dispatch_inbound", reject)
-            mp.setattr(agent.turn_delivery_factory, "unrouted", lambda *args: SimpleNamespace(fail=fail))
+            mp.setattr(agent.bus, "publish_outbound", hold_delivery)
             await agent.bus.publish_inbound(message())
             consumer = asyncio.create_task(agent.run())
             try:
                 async with asyncio.timeout(3):
-                    await entered.wait()
+                    assert await notice == TurnFailureNotice("internal")
                 assert agent.bus.inbound_size == 0
                 assert not agent._active_tasks
                 with pytest.raises(RuntimeBusyError):
@@ -222,7 +216,7 @@ async def test_maintenance_admission_direct_turns_and_dispatch_ownership(loop_fa
                 await asyncio.gather(consumer, return_exceptions=True)
 
 
-async def test_background_tasks_events_and_subagent_ownership(loop_factory, monkeypatch):
+async def test_background_tasks_and_events_ownership(loop_factory, monkeypatch):
     # 1. Scheduled background work blocks maintenance before it starts and while running
     async with _make_agent(loop_factory) as agent:
         entered, release = asyncio.Event(), asyncio.Event()
@@ -280,37 +274,6 @@ async def test_background_tasks_events_and_subagent_ownership(loop_factory, monk
         with agent.maintenance():
             assert background_finished.is_set()
             assert not agent.bus.has_pending_events
-
-    # 3. Subagent execution and its exec cleanup are both busy
-    async with _make_agent(loop_factory) as agent:
-        manager = agent.subagents
-        manager.runner.run = AsyncMock(return_value=AgentRunResult(messages=[], final_content="finished"))
-        runtime = LLMRuntime.capture(agent.provider, "test-model", context_window_tokens=4096)
-        await manager.spawn("child", runtime=runtime)
-        cleaning, release = asyncio.Event(), asyncio.Event()
-        original = agent._exec_session_manager.terminate_by_owner
-
-        async def cleanup(owner):
-            cleaning.set()
-            await release.wait()
-            return await original(owner)
-
-        with monkeypatch.context() as mp:
-            mp.setattr(agent._exec_session_manager, "terminate_by_owner", cleanup)
-            try:
-                with pytest.raises(RuntimeBusyError):
-                    with agent.maintenance():
-                        pytest.fail("subagent was missed")
-                async with asyncio.timeout(3):
-                    await cleaning.wait()
-                with pytest.raises(RuntimeBusyError):
-                    with agent.maintenance():
-                        pytest.fail("subagent cleanup was missed")
-            finally:
-                release.set()
-                await manager.close()
-                await agent.bus.drain()
-        assert not manager.has_pending_work
 
 
 async def test_idle_storage_scan_maintenance_and_single_flight(loop_factory, monkeypatch):
@@ -768,7 +731,8 @@ async def test_deleted_session_during_automation_does_not_deadlock_cron_triggers
         started, release = asyncio.Event(), asyncio.Event()
 
         async def chat_cron(*args, **kwargs):
-            if current_request_context().session_key == dead_key:
+            if "work on deleted session" in str(kwargs["messages"][-1]):
+                assert current_request_context().session_key != dead_key
                 started.set()
                 await release.wait()
                 return LLMResponse(content="stale cron reply")
@@ -821,6 +785,9 @@ async def test_deleted_session_during_automation_does_not_deadlock_cron_triggers
                 ):
                     await asyncio.sleep(0.01)
 
+            notice = await asyncio.wait_for(agent.bus.consume_inbound(), 3)
+            assert notice.session_key == healthy_key
+            await agent._dispatch_inbound(notice)
             await settle(agent)
             with agent.maintenance():
                 assert agent.bus.admission.paused

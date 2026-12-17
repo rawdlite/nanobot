@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { MoreHorizontal } from "@/icons";
 import { useTranslation } from "react-i18next";
 import { MessageBlockMenuActions, MessageBubble, MessageCopyButton } from "@/components/MessageBubble";
@@ -6,12 +6,12 @@ import { FallbackResponseSources } from "@/components/ResponseSourceBadge";
 import { AgentActivityCluster } from "@/components/thread/AgentActivityCluster";
 import { sameHistoryRowIdentity, type HistoryRowIdentity, type HistoryRowSource } from "@/components/thread/history-row-identity";
 import { ThreadDivider } from "@/components/thread/ThreadDivider";
-import { AssistantSelectionAction } from "@/components/thread/AssistantSelectionAction";
+import { AssistantSelectionAction, type QuoteSelection } from "@/components/thread/AssistantSelectionAction";
 import { editSourceId, messageEditorSlots, useMessageEditing } from "@/components/thread/MessageEditing";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { useFloatingPortal } from "@/components/ui/floating-portal";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
-import { leadingDisplayNoopCount, projectActivityTimeline, type TurnUnit } from "@/lib/activity-timeline";
+import { isAnswerClosed, leadingDisplayNoopCount, projectActivityTimeline, type TurnUnit } from "@/lib/activity-timeline";
 import { cn } from "@/lib/utils";
 import type { CliAppInfo, McpPresetInfo, RetryStatus, SlashCommand, UIMessage } from "@/lib/types";
 
@@ -24,7 +24,6 @@ interface ThreadMessagesProps {
   messages: UIMessage[];
   beforeUnit?: { key: string; content: ReactNode };
   topInset?: boolean;
-  afterUserMessage?: (message: UIMessage) => ReactNode;
   temporary?: boolean;
   isStreaming?: boolean;
   activeTurnId?: string | null;
@@ -40,7 +39,8 @@ interface ThreadMessagesProps {
   onLoadTraceDetails?: (refs: string[]) => void | Promise<void>;
   onOpenFilePreview?: (path: string) => void;
   onForkFromMessage?: (beforeUserIndex: number) => void;
-  onQuoteSelection?: (text: string) => void;
+  quotedUnits?: ReadonlySet<string>;
+  onQuoteSelection?: QuoteSelection;
 }
 
 export type DisplayUnit = TurnUnit;
@@ -115,6 +115,45 @@ function ThreadPromptInset() {
   return <div ref={ref} aria-hidden className="thread-prompt-inset mx-auto w-full max-w-[var(--content-column-width)]" />;
 }
 
+interface OffscreenLayoutMetrics {
+  width: number;
+  fontSize: number;
+}
+
+function readReadingFontSize(element: HTMLElement): number {
+  const style = getComputedStyle(element);
+  const rootStyle = getComputedStyle(document.documentElement);
+  const raw = (
+    style.getPropertyValue("--text-reading-size").trim()
+    || rootStyle.getPropertyValue("--text-reading-size").trim()
+  );
+  const parsed = Number.parseFloat(raw);
+  if (Number.isFinite(parsed) && parsed > 0) {
+    if (raw.endsWith("rem")) {
+      const rootPx = Number.parseFloat(rootStyle.fontSize) || 16;
+      return parsed * rootPx;
+    }
+    return parsed;
+  }
+  const custom = Number.parseFloat(
+    style.getPropertyValue("--custom-reading-size").trim()
+    || rootStyle.getPropertyValue("--custom-reading-size").trim(),
+  );
+  if (Number.isFinite(custom) && custom > 0) return custom;
+  const fallback = Number.parseFloat(style.fontSize) || Number.parseFloat(rootStyle.fontSize);
+  return Number.isFinite(fallback) && fallback > 0 ? fallback : 16;
+}
+
+function estimatePlaceholderHeight(
+  measured: { height: number; width: number; fontSize: number },
+  current: OffscreenLayoutMetrics,
+): number {
+  const widthRatio = measured.width > 0 && current.width > 0 ? measured.width / current.width : 1;
+  const fontRatio = measured.fontSize > 0 && current.fontSize > 0 ? current.fontSize / measured.fontSize : 1;
+  if (Math.abs(widthRatio - 1) < 0.005 && Math.abs(fontRatio - 1) < 0.005) return measured.height;
+  return Math.max(24, Math.round(measured.height * widthRatio * fontRatio));
+}
+
 export function ThreadMessages({
   editScope,
   historyComplete = false,
@@ -123,7 +162,6 @@ export function ThreadMessages({
   messages,
   beforeUnit,
   topInset = false,
-  afterUserMessage,
   temporary = false,
   isStreaming = false,
   activeTurnId = null,
@@ -138,20 +176,56 @@ export function ThreadMessages({
   onLoadTraceDetails,
   onOpenFilePreview,
   onForkFromMessage,
+  quotedUnits,
   onQuoteSelection,
 }: ThreadMessagesProps) {
   const { t } = useTranslation();
   const messageListRef = useRef<HTMLDivElement>(null);
   const noHover = useMediaQuery("(hover: none)");
   const [narrowList, setNarrowList] = useState(false);
+  const layoutMetricsRef = useRef<OffscreenLayoutMetrics>({ width: 0, fontSize: 16 });
+  const layoutListenersRef = useRef(new Set<(metrics: OffscreenLayoutMetrics) => void>());
+  const subscribeOffscreenLayout = useCallback((listener: (metrics: OffscreenLayoutMetrics) => void) => {
+    layoutListenersRef.current.add(listener);
+    return () => {
+      layoutListenersRef.current.delete(listener);
+    };
+  }, []);
   useLayoutEffect(() => {
     const list = messageListRef.current;
-    if (!list || noHover) return;
-    const measure = (width: number) => setNarrowList(width > 0 && width < 768);
-    measure(list.getBoundingClientRect().width);
-    const observer = new ResizeObserver(([entry]) => measure(entry.contentRect.width));
-    observer.observe(list);
-    return () => observer.disconnect();
+    if (!list) return;
+    const syncLayout = (observedWidth?: number) => {
+      const width = observedWidth ?? list.getBoundingClientRect().width;
+      if (!noHover) setNarrowList(width > 0 && width < 768);
+      const fontSize = readReadingFontSize(list);
+      const previous = layoutMetricsRef.current;
+      const widthChanged = width > 0 && Math.abs(width - previous.width) >= 2;
+      const fontChanged = Math.abs(fontSize - previous.fontSize) >= 0.25;
+      const next: OffscreenLayoutMetrics = {
+        width: width > 0 ? width : previous.width,
+        fontSize,
+      };
+      layoutMetricsRef.current = next;
+      if (widthChanged || fontChanged) {
+        for (const listener of layoutListenersRef.current) listener(next);
+      }
+    };
+    syncLayout();
+    const observer = typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver(([entry]) => syncLayout(entry.contentRect.width));
+    observer?.observe(list);
+    const rootObserver = typeof MutationObserver === "undefined"
+      ? null
+      : new MutationObserver(() => syncLayout());
+    rootObserver?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-reading-text-size", "style", "lang"],
+    });
+    return () => {
+      observer?.disconnect();
+      rootObserver?.disconnect();
+    };
   }, [noHover]);
   const mobileActions = noHover || narrowList;
   const units = useMemo(() => buildDisplayUnits(messages), [messages]);
@@ -183,14 +257,8 @@ export function ThreadMessages({
   const unitKeys = useMemo(() => unitKeysForDisplay(units), [units]);
   const scrollAnchors = useMemo(() => scrollAnchorsForUnits(units), [units]);
   const messageBlocks = useMemo(
-    () => completedMessageBlocks(
-      units,
-      unitKeys,
-      isStreaming,
-      activeTurnId,
-      currentTurnStartIndex,
-    ),
-    [activeTurnId, currentTurnStartIndex, isStreaming, unitKeys, units],
+    () => classifyMessageBlocks(units, isStreaming, activeTurnId, currentTurnStartIndex),
+    [activeTurnId, currentTurnStartIndex, isStreaming, units],
   );
   const offscreenObserverRef = useRef<{
     observer: IntersectionObserver;
@@ -284,7 +352,7 @@ export function ThreadMessages({
   const inset = topInset ? <ThreadPromptInset /> : null;
   const preludeInset = preludeIndex === 0 ? inset : null;
   const renderPrelude = (prefix: ReactNode, marginTop?: string) => prefix || preludeInset
-    ? <div key="thread-prelude" className={cn("flow-root", marginTop)}>{prefix}{preludeInset}</div> : null;
+    ? <div key="thread-prelude" data-thread-prelude={preludeInset ? "top" : undefined} className={cn("flow-root", marginTop)}>{prefix}{preludeInset}</div> : null;
 
   return (
     <div ref={messageListRef} data-compact-message-actions={mobileActions || undefined} className="flex w-full flex-col">
@@ -307,10 +375,10 @@ export function ThreadMessages({
           && next.message.kind === "turn_stopped"
             ? "stopped"
             : undefined;
-        const contextBlockKey = messageBlocks.blockKeys[index]
-          ?? (unit.type === "message" && unit.message.role === "user"
-            ? `message-block-${unitKeys[index]}`
-            : undefined);
+        // Track hover before the answer closes so a stationary pointer reveals Copy.
+        const contextBlockKey = unit.type === "message" && unit.message.kind !== "compaction"
+          ? `message-block-${unitKeys[index]}`
+          : undefined;
         const suppressUnit = messageBlocks.suppressedUnitIndices.has(index);
         const previousVisibleIndex = previousVisibleUnitIndex(
           index,
@@ -320,7 +388,7 @@ export function ThreadMessages({
           ? ""
           : marginAfterPrevUnit(units[previousVisibleIndex], unit);
         const deferOffscreenRender =
-          index < units.length - 1
+          index < units.length - 1 && !quotedUnits?.has(unitKeys[index])
           && (
             unit.type === "activity"
               ? !liveActivityClusterIndices.has(index)
@@ -339,11 +407,7 @@ export function ThreadMessages({
             : undefined;
         const unitTurnStreaming = unit.type === "activity"
           ? liveActivityClusterIndices.has(index)
-          : isStreaming && (
-              unit.message.turnId && activeTurnId !== null
-                ? unit.message.turnId === activeTurnId
-                : index > currentTurnStartIndex
-            );
+          : messageBlocks.activeAnswers.has(index);
         if (
           unit.type === "message"
           && unit.message.role === "user"
@@ -382,6 +446,8 @@ export function ThreadMessages({
             contextBlockMenuOpen={contextBlockKey === openContextBlockKey}
             deferOffscreenRender={deferOffscreenRender}
             observeOffscreen={observeOffscreen}
+            layoutMetricsRef={layoutMetricsRef}
+            subscribeOffscreenLayout={subscribeOffscreenLayout}
             isTurnStreaming={unitTurnStreaming}
             runStartedAtMs={unit.type === "activity" && unitTurnStreaming && runStartedAt != null ? runStartedAt * 1000 : undefined}
             retryStatus={
@@ -404,9 +470,6 @@ export function ThreadMessages({
             onContextBlockFocusChange={setContextBlockFocused}
             onContextBlockMenuOpenChange={setContextBlockMenuOpen}
           />
-          {unit.type === "message" && unit.message.role === "user" ? (
-            afterUserMessage?.(unit.message)
-          ) : null}
           </Fragment>,
         ];
       })]}
@@ -498,6 +561,8 @@ interface ThreadDisplayUnitProps {
     element: HTMLElement,
     onEntry: (entry: IntersectionObserverEntry) => void,
   ) => (() => void) | undefined;
+  layoutMetricsRef: MutableRefObject<OffscreenLayoutMetrics>;
+  subscribeOffscreenLayout: (listener: (metrics: OffscreenLayoutMetrics) => void) => () => void;
   isTurnStreaming: boolean;
   runStartedAtMs?: number;
   retryStatus: RetryStatus | null;
@@ -544,6 +609,7 @@ function MessageBlockMenu({
   const portal = useFloatingPortal();
   const label = t("message.actions");
   const editingRef = useRef(false);
+  if (isTurnStreaming && (!message.content.trim() || !isAnswerClosed(message))) return null;
   const actions = <MessageBlockMenuActions
     message={message}
     isTurnStreaming={isTurnStreaming}
@@ -558,7 +624,7 @@ function MessageBlockMenu({
   if (mobileActions) {
     return <div data-message-mobile-actions className={cn("mt-1 flex items-center", message.role === "user" ? "me-2 justify-end" : "-ms-2")}>
       <MessageCopyButton message={message} className="h-11 w-8 [&_svg]:h-4 [&_svg]:w-4" />
-      <Dialog open={open} onOpenChange={onOpenChange}>
+      {!isTurnStreaming && <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogTrigger asChild>
           <button type="button" data-message-block-menu-trigger aria-label={label}
             className="inline-flex h-11 w-8 items-center justify-center rounded-control text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
@@ -577,7 +643,7 @@ function MessageBlockMenu({
           <DialogTitle className="px-2 pb-2 text-sm font-medium text-muted-foreground">{label}</DialogTitle>
           {actions}
         </DialogContent>
-      </Dialog>
+      </Dialog>}
     </div>;
   }
   return <div data-message-side-actions className="message-side-actions" data-side={message.role === "user" && !message.sessionMessage ? "right" : "left"}>
@@ -604,6 +670,8 @@ const ThreadDisplayUnit = memo(function ThreadDisplayUnit({
   contextBlockMenuOpen,
   deferOffscreenRender,
   observeOffscreen,
+  layoutMetricsRef,
+  subscribeOffscreenLayout,
   isTurnStreaming,
   runStartedAtMs,
   retryStatus,
@@ -629,7 +697,8 @@ const ThreadDisplayUnit = memo(function ThreadDisplayUnit({
     historyRows.set(element, scrollAnchor);
     return () => { historyRows.delete(element); };
   }, [historyRows, scrollAnchor]);
-  const heightRef = useRef(0);
+  const measuredLayoutRef = useRef<{ height: number; width: number; fontSize: number } | null>(null);
+  const [placeholderHeight, setPlaceholderHeight] = useState(0);
   const [nearViewport, setNearViewport] = useState(true);
   const [interacted, setInteracted] = useState(false);
   const retainContent = !deferOffscreenRender || interacted || nearViewport || !!searchHitId;
@@ -643,11 +712,26 @@ const ThreadDisplayUnit = memo(function ThreadDisplayUnit({
           ? rectHeight
           : element.getBoundingClientRect().height;
         if (height <= 0) return;
-        heightRef.current = height;
+        const currentLayout = layoutMetricsRef.current;
+        measuredLayoutRef.current = {
+          height,
+          width: currentLayout.width || element.getBoundingClientRect().width,
+          fontSize: currentLayout.fontSize,
+        };
+        setPlaceholderHeight(height);
       }
       setNearViewport(entry.isIntersecting);
     });
-  }, [deferOffscreenRender, interacted, observeOffscreen]);
+  }, [deferOffscreenRender, interacted, layoutMetricsRef, observeOffscreen]);
+  useEffect(() => {
+    if (retainContent || suppressUnit) return;
+    return subscribeOffscreenLayout((next) => {
+      const measured = measuredLayoutRef.current;
+      if (!measured) return;
+      const estimated = estimatePlaceholderHeight(measured, next);
+      setPlaceholderHeight((current) => (current === estimated ? current : estimated));
+    });
+  }, [retainContent, subscribeOffscreenLayout, suppressUnit]);
   const beginEdit = unit.type === "message" && unit.message.role === "user" ? editing?.begin : undefined;
   const blockMenu = unit.type === "message" && contextBlockKey !== undefined && !isEditing ? (
     <MessageBlockMenu
@@ -671,7 +755,7 @@ const ThreadDisplayUnit = memo(function ThreadDisplayUnit({
           marginTop,
           contextBlockKey !== undefined && "message-context-hit-area relative",
         )}
-        style={retainContent || suppressUnit ? undefined : { height: heightRef.current }}
+        style={retainContent || suppressUnit ? undefined : { height: placeholderHeight }}
         onPointerDownCapture={() => {
           setInteracted(true);
           onContextBlockActiveChange(contextBlockKey ?? null);
@@ -728,7 +812,7 @@ const ThreadDisplayUnit = memo(function ThreadDisplayUnit({
             {mobileActions ? blockMenu : null}
             {unit.message.role === "assistant"
             && unit.message.kind !== "compaction"
-            && contextBlockKey === undefined ? (
+            && isTurnStreaming ? (
               <FallbackResponseSources
                 sources={unit.message.responseSources}
                 className="relative mt-0.5 text-muted-foreground"
@@ -1001,20 +1085,14 @@ function marginAfterPrevUnit(
   return "mt-5";
 }
 
-interface CompletedMessageBlocks {
-  blockKeys: Array<string | undefined>;
-  suppressedUnitIndices: Set<number>;
-}
-
-function completedMessageBlocks(
+function classifyMessageBlocks(
   units: DisplayUnit[],
-  unitKeys: string[],
   isStreaming: boolean,
   activeTurnId: string | null,
   currentTurnStartIndex: number,
-): CompletedMessageBlocks {
-  const result: CompletedMessageBlocks = {
-    blockKeys: new Array<string | undefined>(units.length),
+) {
+  const result = {
+    activeAnswers: new Set<number>(),
     suppressedUnitIndices: new Set(units.flatMap((unit, index) =>
       unit.type === "activity" && !unit.messages.length ? [index] : [])),
   };
@@ -1031,16 +1109,10 @@ function completedMessageBlocks(
       if (activeTurnId && turnId) return turnId === activeTurnId;
       return index > currentTurnStartIndex;
     });
-    if (groupIsStreaming) return;
-
-    const blockIndices = indices.filter((index) => {
+    if (!groupIsStreaming) return;
+    for (const index of indices) {
       const unit = units[index];
-      return unit.type === "message"
-        && unit.message.role === "assistant"
-        && unit.message.kind !== "compaction";
-    });
-    for (const index of blockIndices) {
-      result.blockKeys[index] = `message-block-${unitKeys[index]}`;
+      if (unit.type === "message" && unit.message.role === "assistant") result.activeAnswers.add(index);
     }
   };
 

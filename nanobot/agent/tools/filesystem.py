@@ -244,7 +244,7 @@ def _decode_error_message(error: UnicodeDecodeError, offset: int) -> str:
 )
 class ReadFileTool(_FsTool):
     """Read file contents with optional line-based pagination."""
-    _scopes = {"core", "subagent", "memory"}
+    _scopes = {"core", "memory"}
 
     _MAX_CHARS = 128_000
     _MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024
@@ -311,7 +311,8 @@ class ReadFileTool(_FsTool):
                         return self._file_too_large(len(first))
 
                     mime = detect_image_mime(first) or mimetypes.guess_type(path)[0]
-                    if mime and mime.startswith("image/"):
+                    # Read SVG as XML source; providers can reject it as image input.
+                    if mime and mime.startswith("image/") and mime != "image/svg+xml":
                         chunks = [first]
                         bytes_read = len(first)
                         # Bound each read without preallocating from a size that
@@ -584,7 +585,7 @@ class ReadFileTool(_FsTool):
 )
 class WriteFileTool(_WritableFsTool):
     """Write content to a file."""
-    _scopes = {"core", "subagent", "memory"}
+    _scopes = {"core", "memory"}
 
     @property
     def name(self) -> str:
@@ -627,7 +628,7 @@ class WriteFileTool(_WritableFsTool):
 )
 class ListDirTool(_FsTool):
     """List directory contents with optional recursion."""
-    _scopes = {"core", "subagent"}
+    _scopes = {"core"}
 
     _DEFAULT_MAX = 200
     _IGNORE_DIRS = {

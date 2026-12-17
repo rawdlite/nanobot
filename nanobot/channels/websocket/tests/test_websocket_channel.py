@@ -1515,6 +1515,18 @@ async def test_webui_sidebar_state_and_archive_broadcasts(
                 assert not result["ok"] and result["error"]["status"] == 400
             peer.send.assert_not_awaited()
             assert await sessions.state.archived_keys() == ["websocket:b"]
+
+            # A second delete of the same session must not trigger another list refresh.
+            for request_id, deleted in (("delete-a", True), ("delete-again", False)):
+                await channel._dispatch_envelope(source, "webui-client", {
+                    "type": "webui_request", "action": "session.delete", "request_id": request_id,
+                    "payload": {"key": "websocket:a"},
+                })
+                await asyncio.gather(*tuple(channel._commands.request_tasks.values()))
+                response = json.loads(source.send.await_args.args[0])
+                assert response["ok"] and response["result"]["deleted"] is deleted
+                peer.send.assert_awaited_once()
+                assert json.loads(peer.send.await_args.args[0]) == {"event": "sessions_changed"}
         finally:
             await channel.stop()
             await sessions.state.aclose()
@@ -2679,25 +2691,30 @@ async def test_send_delta_streaming_merging_source_metadata_and_image_rewrites(
     img_channel = WebSocketChannel(
         {"enabled": True, "allowFrom": ["*"], "streaming": True},
         bus,
-        gateway=_basic_handler(bus, workspace_path=workspace),
+        gateway=_basic_handler(bus, workspace_path=workspace, session_manager=history.sessions),
     )
-    img_ws1 = AsyncMock()
-    img_channel._attach(img_ws1, "chat-img-chunked")
-    await img_channel.send_delta("chat-img-chunked", "![Diagram](", stream_id="sid")
-    await img_channel.send_delta("chat-img-chunked", "diagram.png)", stream_id="sid")
-    await img_channel.send_delta("chat-img-chunked", "", stream_id="sid", stream_end=True)
-    assert img_ws1.send.await_count == 3
-    final_chunked = json.loads(img_ws1.send.call_args_list[2][0][0])
-    assert final_chunked["event"] == "stream_end"
-    assert final_chunked["text"].startswith("![Diagram](/api/media/")
-
-    img_ws2 = AsyncMock()
-    img_channel._attach(img_ws2, "chat-img-inline")
-    await img_channel.send_delta("chat-img-inline", "![Diagram](diagram.png)", stream_id="sid", stream_end=True)
-    img_ws2.send.assert_awaited_once()
-    final_inline = json.loads(img_ws2.send.await_args.args[0])
-    assert final_inline["event"] == "stream_end"
-    assert final_inline["text"].startswith("![Diagram](/api/media/")
+    generated = fake_media_dir("generated") / "image.png"
+    generated.write_bytes((workspace / "diagram.png").read_bytes())
+    restarted = _basic_handler(bus, workspace_path=workspace).media
+    for chat, chunks in (
+        ("chat-img-chunked", ["![Diagram](", f"<{generated.as_posix()}>)", ""]),
+        ("chat-img-inline", ["![Diagram](diagram.png)"]),
+    ):
+        ws = AsyncMock()
+        img_channel._attach(ws, chat)
+        for chunk in chunks[:-1]:
+            await history.stream(img_channel, "send_delta", chat, chunk, stream_id="sid")
+        await history.stream(img_channel, "send_delta", chat, chunks[-1], stream_id="sid", stream_end=True)
+        assert ws.send.await_count == len(chunks)
+        live = _sent_ws_payloads(ws)[-1]
+        key = f"websocket:{chat}"
+        stored, = history.read(key)
+        assert stored["text"] == "".join(chunks)
+        replay, = history.build(key, augment_assistant_text=restarted.rewrite_local_markdown_images)["events"]
+        for event in (live, replay):
+            assert event["event"] == "stream_end"
+            assert event["text"].startswith("![Diagram](/api/media/")
+        assert live["text"] != replay["text"]
 
 
 @pytest.mark.asyncio
@@ -4020,28 +4037,28 @@ async def test_settings_api_returns_safe_subset_and_updates_whitelist(
             webui_client,
             "settings.model_configuration.create",
             {
-                "label": "Fast writing",
+                "name": "Fast writing",
                 "provider": "openai",
                 "model": "openai/gpt-4.1-mini",
             },
         )
         assert created_preset.status_code == 200
         created_body = created_preset.json()
-        assert created_body["created_model_preset"] == "fast-writing"
+        assert created_body["created_model_preset"] == "Fast writing"
         assert created_body["agent"]["model_preset"] == "deep"
         assert created_body["agent"]["model"] == "anthropic/claude-opus-4-5"
         assert created_body["model_call_order"] == ["deep"]
         created_presets = {
             preset["name"]: preset for preset in created_body["model_presets"]
         }
-        assert created_presets["fast-writing"]["label"] == "fast-writing"
-        assert created_presets["fast-writing"]["provider"] == "openai"
+        assert created_presets["Fast writing"]["label"] == "Fast writing"
+        assert created_presets["Fast writing"]["provider"] == "openai"
 
         updated_preset = await _webui_mutate(
             webui_client,
             "settings.model_configuration.update",
             {
-                "name": "fast-writing",
+                "name": "Fast writing",
                 "new_name": "Codex",
                 "provider": "openai",
                 "model": "openai/gpt-5.5",
@@ -5385,8 +5402,7 @@ async def test_webui_thread_legacy_backfill_visibility_rules(
 
     from websockets.http11 import Request
 
-    from nanobot.cron.session_turns import CRON_HISTORY_META
-    from nanobot.session.automation_turns import AUTOMATION_HISTORY_META
+    from nanobot.session.automation_turns import AUTOMATION_HISTORY_META, CRON_HISTORY_META
     from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 
     monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)

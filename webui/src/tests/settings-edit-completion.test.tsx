@@ -269,7 +269,7 @@ describe("model editor completion boundaries", () => {
     expect(requestMutationMock).not.toHaveBeenCalled();
     fireEvent.blur(effort);
     await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith(
-      "settings.model_configuration.update", { name: "primary", reasoning_effort: "m" }, 20_000,
+      "settings.model_configuration.update", { include_usage: false, name: "primary", reasoning_effort: "m" }, 20_000,
     ));
   });
 
@@ -294,7 +294,7 @@ describe("model editor completion boundaries", () => {
       model_call_order: ["First"],
     }));
     await waitFor(() => expect(requestMutationMock).toHaveBeenLastCalledWith(
-      "settings.model_configuration.update", { name: "First", new_name: "primary" }, 20_000,
+      "settings.model_configuration.update", { include_usage: false, name: "First", new_name: "primary" }, 20_000,
     ));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(screen.getByTestId("model-call-order-row-primary")).toBeInTheDocument();
@@ -325,7 +325,7 @@ describe("model editor completion boundaries", () => {
       model_call_order: ["First"],
     }));
     await waitFor(() => expect(requestMutationMock).toHaveBeenLastCalledWith(
-      "settings.model_configuration.update", { name: "First", new_name: "Latest" }, 20_000,
+      "settings.model_configuration.update", { include_usage: false, name: "First", new_name: "Latest" }, 20_000,
     ));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(screen.getByTestId("model-call-order-row-Latest")).toBeInTheDocument();
@@ -368,5 +368,18 @@ describe("model editor completion boundaries", () => {
       "settings.runtime_config.update", { values: { "gateway.port": 18799 } }, 20_000,
     ));
     await waitFor(() => expect(leave).toHaveBeenCalledTimes(1));
+  });
+
+  it("closes ReasoningEffortPicker on Tab out and labels its listbox", () => {
+    render(<Dialog open><DialogContent aria-describedby={undefined}><DialogTitle>Model</DialogTitle>
+      <ReasoningEffortPicker token="test" provider={undefined} model="test" value="" onChange={() => {}} />
+      <input aria-label="Next field" />
+    </DialogContent></Dialog>);
+    const effort = screen.getByRole("combobox", { name: "Reasoning effort" });
+    effort.focus();
+    fireEvent.click(effort);
+    expect(screen.getByRole("listbox", { name: "Reasoning effort" })).toBeVisible();
+    fireEvent.keyDown(effort, { key: "Tab" });
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
   });
 });
