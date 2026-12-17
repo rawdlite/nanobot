@@ -34,7 +34,15 @@ from nanobot.agent.model_runtime import ModelRuntimeResolver
 from nanobot.agent.pending_inputs import PendingInputs
 from nanobot.agent.runner import AgentCheckpoint, AgentRunner, AgentRunResult, AgentRunSpec
 from nanobot.agent.session_inbox import SessionExecutionClosedError, SessionInbox, SessionInboxes
-from nanobot.agent.subagent import SUBAGENT_RUN_META, SubagentService
+from nanobot.agent.subagent import (
+    SUBAGENT_PROFILE_META,
+    SUBAGENT_RUN_META,
+    SubagentProfile,
+    SubagentService,
+    profile_disabled_mcp_tools,
+    profile_disabled_tools,
+    profile_skill_exclude,
+)
 from nanobot.agent.tools.context import (
     BACKGROUND_CHECK_META,
     RequestContext,
@@ -73,7 +81,7 @@ from nanobot.command import CommandContext, CommandRouter
 from nanobot.command.builtin import register_core_commands
 from nanobot.command.results import as_text_message, message_text
 from nanobot.command.router import CommandExpansion, command_text
-from nanobot.config.live_settings import SettingsStore
+from nanobot.config.live_settings import SettingsSnapshot, SettingsStore
 from nanobot.config.network import NetworkConfig
 from nanobot.config.schema import AgentDefaults, ModelPresetConfig
 from nanobot.events import NO_EVENTS, AgentEvent, EventSink
@@ -219,6 +227,25 @@ class TurnContext:
         if self.runtime is None:
             raise RuntimeError("turn runtime is not initialized; BUILD must run before this stage")
         return self.runtime
+
+
+def _subagent_profile_for_turn(
+    settings: SettingsSnapshot, msg: InboundMessage | None,
+) -> tuple[str | None, SubagentProfile | None]:
+    """Resolve the subagent profile a child turn selected, if any.
+
+    An unknown name is tolerated at run time (the spawn already validated it)
+    and degrades to the default subagent scope with a warning.
+    """
+    name = msg.metadata.get(SUBAGENT_PROFILE_META) if msg is not None else None
+    if not isinstance(name, str) or not name:
+        return None, None
+    profile = settings.subagent_profiles.get(name)
+    if profile is None:
+        logger.warning(
+            "Subagent turn names unknown profile '{}'; using the default subagent scope", name,
+        )
+    return name, profile
 
 
 class AgentLoop:
@@ -1114,6 +1141,7 @@ class AgentLoop:
         commit_session: bool = True,
     ) -> AgentRunResult:
         settings = self.settings_store.current
+        profile_name, profile_spec = _subagent_profile_for_turn(settings, initial_message)
 
         ephemeral = ephemeral or (session is not None and not session.policy.persist)
         # Detached SDK turns can share a durable key without owning that session.
@@ -1182,6 +1210,11 @@ class AgentLoop:
                 include_memory=include_memory,
                 has_cron=has_cron,
                 mcp_servers=mcp_server_directory(effective_tools),
+                skill_exclude=(
+                    profile_skill_exclude(self.context.skills, profile_name or "", profile_spec)
+                    if profile_spec is not None else None
+                ),
+                system_suffix=profile_spec.system_suffix if profile_spec is not None else "",
             )
             hidden_marker = (
                 {"kind": "internal_continuation"}
@@ -1254,7 +1287,11 @@ class AgentLoop:
                 ),
                 tools=effective_tools,
                 runtime=runtime,
-                max_iterations=settings.max_tool_iterations,
+                max_iterations=(
+                    profile_spec.max_iterations
+                    if profile_spec is not None and profile_spec.max_iterations
+                    else settings.max_tool_iterations
+                ),
                 max_tool_result_chars=settings.max_tool_result_chars,
                 transcript_input=transcript_input,
                 transcript_builder=transcript_builder,
@@ -2063,6 +2100,12 @@ class AgentLoop:
         await ctx.delivery.bind_session_generation(session.generation)
         ctx.ephemeral = ctx.ephemeral or not session.policy.persist
         ctx.tools = self._session_tools(ctx.tools, session)
+        profile_name, profile_spec = _subagent_profile_for_turn(self.settings_store.current, msg)
+        if profile_spec is not None:
+            ctx.tools = ctx.tools.excluding(
+                profile_disabled_tools(ctx.tools, profile_spec)
+                | profile_disabled_mcp_tools(ctx.tools, profile_name or "", profile_spec)
+            )
 
         if ctx.kind is TurnKind.SYSTEM:
             logger.info("Processing system message from {}", msg.sender_id)

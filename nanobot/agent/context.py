@@ -108,6 +108,8 @@ class ContextBuilder:
         include_memory: bool = True,
         has_cron: bool = True,
         mcp_servers: tuple[MCPServerInfo, ...] = (),
+        skill_exclude: frozenset[str] | None = None,
+        system_suffix: str = "",
     ) -> str:
         """Build the system prompt from identity, bootstrap files, memory, and skills."""
         root = workspace or self.skills.project_workspace
@@ -138,6 +140,8 @@ class ContextBuilder:
                 record_source(self.memory.memory_file, "", loaded=False)
 
         excluded_skills = self._excluded_skills(include_memory=include_memory, has_cron=has_cron)
+        if skill_exclude:
+            excluded_skills |= skill_exclude
         with self.prompt_scope(root):
             active_skills = self.skills.get_always_skills(exclude=excluded_skills)
             if active_skills:
@@ -154,6 +158,9 @@ class ContextBuilder:
 
         if session_summary and not is_empty_summary(session_summary["text"]):
             parts.append(f"[Archived Context Summary]\n\n{session_summary['text']}")
+
+        if system_suffix.strip():
+            parts.append(system_suffix.strip())
 
         return "\n\n---\n\n".join(parts)
 
@@ -280,6 +287,8 @@ class ContextBuilder:
         include_memory: bool = True,
         has_cron: bool = True,
         mcp_servers: tuple[MCPServerInfo, ...] = (),
+        skill_exclude: frozenset[str] | None = None,
+        system_suffix: str = "",
     ) -> list[dict[str, Any]]:
         """Build a model transcript while preserving the fresh-turn boundary."""
         root = workspace or self.skills.project_workspace
@@ -292,6 +301,8 @@ class ContextBuilder:
                     include_memory=include_memory,
                     has_cron=has_cron,
                     mcp_servers=mcp_servers,
+                    skill_exclude=skill_exclude,
+                    system_suffix=system_suffix,
                 )
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": system_prompt},

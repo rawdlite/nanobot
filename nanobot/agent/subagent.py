@@ -1,22 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 from loguru import logger
 
 from nanobot.agent.tools.context import BACKGROUND_CHECK_META
+from nanobot.agent.tools.mcp import mcp_config_server_name
+from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.bus.delivery import DELIVERY_RUN_META
 from nanobot.bus.events import INBOUND_META_MESSAGE_SOURCE, InboundMessage
 from nanobot.bus.outbound_events import SessionUpdatedEvent
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.notification_routes import TurnRoute, notification_metadata
 from nanobot.config.live_settings import SettingsStore
-from nanobot.config.schema import AgentDefaults
+from nanobot.config.schema import AgentDefaults, SubagentProfile
 from nanobot.security.workspace_access import WORKSPACE_SCOPE_METADATA_KEY, WorkspaceScope
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 from nanobot.session.manager import SessionManager, SessionPolicy
@@ -26,12 +29,84 @@ from nanobot.session.types import PARENT_SESSION_KEY, SESSION_TYPE_KEY, SessionT
 from nanobot.utils.cancellation import shield_and_drain
 from nanobot.utils.prompt_templates import render_template
 
+if TYPE_CHECKING:
+    from nanobot.agent.skills import SkillsLoader
+
 _WEBUI_CHANNEL = "websocket"
 
 SUBAGENT = SessionType("subagent", needs_handle=False, public_history=False)
 SUBAGENT_METADATA_KEY = "subagent_task"
 SUBAGENT_RUN_META = "_subagent_run_id"
+SUBAGENT_PROFILE_META = "_subagent_profile"
 SUBAGENT_SPAWN_SENDER = "subagent_spawn"
+
+
+def _matches_any(value: str, patterns: Collection[str]) -> bool:
+    return any(fnmatch.fnmatchcase(value, pattern) for pattern in patterns)
+
+
+def resolve_profile(
+    profiles: Mapping[str, SubagentProfile],
+    name: str | None,
+) -> SubagentProfile | None:
+    """Look up a configured profile; an unknown name lists the configured ones."""
+    if not name:
+        return None
+    profile = profiles.get(name)
+    if profile is None:
+        configured = ", ".join(sorted(profiles)) or "none"
+        raise SubagentControlError(
+            f"unknown subagent profile '{name}'; configured profiles: {configured}"
+        )
+    return profile
+
+
+def profile_disabled_tools(registry: ToolRegistry, profile: SubagentProfile) -> frozenset[str]:
+    """Builtin allowlist; MCP exposure stays governed by ``mcp_servers``."""
+    if not profile.tools:
+        return frozenset()
+    return frozenset(
+        name for name in registry.tool_names
+        if not name.startswith("mcp_") and not _matches_any(name, profile.tools)
+    )
+
+
+def profile_disabled_mcp_tools(
+    registry: ToolRegistry, name: str, profile: SubagentProfile,
+) -> frozenset[str]:
+    """Hide MCP tools whose configured server key the profile does not name."""
+    disabled: set[str] = set()
+    matched: set[str] = set()
+    for tool_name in registry.tool_names:
+        server = mcp_config_server_name(registry.get(tool_name))
+        if server is None:
+            continue
+        if _matches_any(server, profile.mcp_servers):
+            matched.add(server)
+        else:
+            disabled.add(tool_name)
+    for selector in profile.mcp_servers:
+        if selector in matched or any(ch in selector for ch in "*?["):
+            continue
+        logger.warning(
+            "Subagent profile '{}' names unconfigured MCP server '{}'", name, selector,
+        )
+    return frozenset(disabled)
+
+
+def profile_skill_exclude(
+    skills: "SkillsLoader", name: str, profile: SubagentProfile,
+) -> frozenset[str]:
+    """Skills to hide from a profile's summary; an empty allowlist hides none."""
+    if not profile.skills:
+        return frozenset()
+    known = {entry["name"] for entry in skills.list_skills(filter_unavailable=False)}
+    for selector in profile.skills:
+        if selector not in known and not any(ch in selector for ch in "*?["):
+            logger.warning(
+                "Subagent profile '{}' names unknown skill '{}'", name, selector,
+            )
+    return frozenset(skill for skill in known if not _matches_any(skill, profile.skills))
 
 SubagentState = Literal[
     "queued", "running", "done", "incomplete", "error", "cancelled", "interrupted",
@@ -51,6 +126,7 @@ class SubagentRecord(TypedDict):
     parent_session_key: str
     title: str
     task_description: str
+    profile: str | None
     model_preset: str | None
     state: SubagentState
     promoted: bool
@@ -92,6 +168,7 @@ class _ActiveChild:
     prompt: str
     workspace_scope: WorkspaceScope | None
     turn_future: asyncio.Future[SubagentTurnOutcome]
+    profile: str | None = None
     origin_message_id: str | None = None
     log_content: bool = True
     check_route: TurnRoute | None = None
@@ -172,6 +249,10 @@ class SubagentService:
         self._admitting = 0
         self._closed = False
 
+    def profile_catalog(self) -> Mapping[str, SubagentProfile]:
+        """Configured subagent profiles, as the orchestrator may select them."""
+        return self.settings_store.current.subagent_profiles
+
     @staticmethod
     def child_key(task_id: str, parent_key: str) -> str:
         """WebUI parents spawn native children in their channel namespace; others spawn ``subagent:<id>``."""
@@ -230,6 +311,7 @@ class SubagentService:
             "parent_session_key": parent,
             "title": title,
             "task_description": task_description or title,
+            "profile": _as_optional_str(task.get("profile")),
             "model_preset": model_preset,
             "state": state,
             "promoted": self.sessions.types.public_history(metadata),
@@ -285,6 +367,7 @@ class SubagentService:
         origin_message_id: str | None = None,
         workspace_scope: WorkspaceScope | None = None,
         model_preset: str | None = None,
+        profile: str | None = None,
         wait: bool = False,
         session_policy: SessionPolicy | None = None,
         parent_generation: str | None = None,
@@ -292,8 +375,8 @@ class SubagentService:
         """Create a background child session and run *task* on AgentLoop."""
         entry = await self._start(
             task, parent_key=parent_key, origin_turn_id=origin_turn_id, origin_message_id=origin_message_id,
-            workspace_scope=workspace_scope, model_preset=model_preset, suppress_notice=wait,
-            session_policy=session_policy, parent_generation=parent_generation,
+            workspace_scope=workspace_scope, model_preset=model_preset, profile=profile,
+            suppress_notice=wait, session_policy=session_policy, parent_generation=parent_generation,
         )
         if wait:
             return await self._wait(entry)
@@ -330,12 +413,17 @@ class SubagentService:
         self, task: str, *, parent_key: str, suppress_notice: bool = False,
         origin_turn_id: str | None = None, origin_message_id: str | None = None,
         workspace_scope: WorkspaceScope | None = None, model_preset: str | None = None,
+        profile: str | None = None,
         session_policy: SessionPolicy | None = None, parent_generation: str | None = None,
         check_route: TurnRoute | None = None, prompt: str | None = None, title: str | None = None,
     ) -> _ActiveChild:
         self.bus.admission.check()
         if self._closed or len(self._active) + self._admitting >= self.MAX_ACTIVE:
             raise SubagentControlError("subagent service is closed or at task capacity")
+
+        profile_spec = resolve_profile(self.settings_store.current.subagent_profiles, profile)
+        if profile_spec is not None and not (model_preset or "").strip() and profile_spec.model_preset:
+            model_preset = profile_spec.model_preset
 
         self._admitting += 1
         try:
@@ -375,6 +463,8 @@ class SubagentService:
                     metadata[WORKSPACE_SCOPE_METADATA_KEY] = parent_header.metadata[WORKSPACE_SCOPE_METADATA_KEY]
             if workspace_scope is not None:
                 metadata[WORKSPACE_SCOPE_METADATA_KEY] = workspace_scope.metadata()
+            if profile is not None:
+                metadata[SUBAGENT_METADATA_KEY]["profile"] = profile
 
             if model_preset is not None:
                 clean_preset = model_preset.strip()
@@ -430,6 +520,7 @@ class SubagentService:
                 workspace_scope=workspace_scope,
                 suppress_notice=suppress_notice,
                 turn_future=loop.create_future(),
+                profile=profile,
                 origin_message_id=origin_message_id,
                 log_content=child.policy.log_content,
                 check_route=check_route,
@@ -529,6 +620,8 @@ class SubagentService:
                         await self._update_task_fields(entry.session_key, {"state": "running"})
                         await self._notify_parent_ui(entry.parent_key)
                         msg_metadata: dict[str, Any] = {SUBAGENT_RUN_META: entry.task_id}
+                        if entry.profile is not None:
+                            msg_metadata[SUBAGENT_PROFILE_META] = entry.profile
                         if entry.check_route is not None:
                             msg_metadata[BACKGROUND_CHECK_META] = True
                         if entry.workspace_scope is not None:

@@ -1823,6 +1823,17 @@ def mcp_server_name_conflicts(name: str, existing: Iterable[str]) -> bool:
     return any(prefix.startswith(other) or other.startswith(prefix) for other in map(_tool_prefix, existing))
 
 
+def mcp_config_server_name(tool: Tool | None) -> str | None:
+    """The ``mcpServers`` config key behind a registered MCP tool, if any.
+
+    Servers self-report a name that need not match their config key, so
+    scoping decisions must key on the configured name recorded at registration.
+    """
+    if isinstance(tool, _MCPWrapperBase):
+        return getattr(tool, "_server_name", None)
+    return None
+
+
 def _tool_belongs_to_server(tool: Tool | None, tool_name: str, server_name: str) -> bool:
     if isinstance(tool, _MCPWrapperBase):
         return getattr(tool, "_server_name", None) == server_name

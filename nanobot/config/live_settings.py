@@ -1,11 +1,12 @@
 """Live scalar settings for one gateway. Resource lifecycles belong to their owners."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from operator import attrgetter
 from threading import Lock
 
-from nanobot.config.schema import AgentDefaults, Config
+from nanobot.config.schema import AgentDefaults, Config, SubagentProfile
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,6 +18,7 @@ class SettingsSnapshot:
     tool_hint_max_length: int
     dream_model_preset: str | None
     restart_mode: str
+    subagent_profiles: Mapping[str, SubagentProfile] = field(default_factory=dict)
 
 
 # These paths are also the acknowledgement keys reported to the settings coordinator.
@@ -27,6 +29,7 @@ _FIELDS = {
     "agents.defaults.session_ttl_minutes": "session_ttl_minutes",
     "agents.defaults.tool_hint_max_length": "tool_hint_max_length",
     "agents.defaults.dream.model_override": "dream_model_preset",
+    "agents.defaults.subagent_profiles": "subagent_profiles",
     "gateway.restart_mode": "restart_mode",
 }
 
@@ -48,13 +51,14 @@ class SettingsStore:
             tool_hint_max_length=settings.tool_hint_max_length,
             dream_model_preset=settings.dream.model_override,
             restart_mode=restart_mode,
+            subagent_profiles=dict(settings.subagent_profiles),
         ))
 
     @property
     def current(self) -> SettingsSnapshot:
         return self._current
 
-    def update(self, **changes: int | str | None) -> None:
+    def update(self, **changes: int | str | Mapping[str, SubagentProfile] | None) -> None:
         with self._writer:
             self._current = replace(self._current, **changes)
 

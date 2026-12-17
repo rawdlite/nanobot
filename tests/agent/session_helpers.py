@@ -18,7 +18,7 @@ from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.command import CommandRouter
 from nanobot.config.network import NetworkConfig
-from nanobot.config.schema import AgentDefaults, ModelPresetConfig, ToolsConfig
+from nanobot.config.schema import AgentDefaults, ModelPresetConfig, SubagentProfile, ToolsConfig
 from nanobot.cron.service import CronService
 from nanobot.providers.base import LLMProvider
 from nanobot.providers.factory import ProviderSnapshot
@@ -54,12 +54,14 @@ def make_agent_loop(
     max_tool_iterations: int | None = None, session_ttl_minutes: int = 0, timezone: str = "UTC",
     tools_config: ToolsConfig | None = None, tool_registry: ToolRegistry | None = None,
     context_builder: ContextBuilder | None = None, session_manager: SessionManager | None = None,
+    subagent_profiles: dict[str, SubagentProfile] | None = None,
     **services: Unpack[_LoopServices],
 ) -> AgentLoop:
     """Compose a test loop with an isolated workspace and no background idle scan."""
     settings = AgentDefaults(
         workspace=str(workspace), timezone=timezone, session_ttl_minutes=session_ttl_minutes,
         idle_compact_check_interval_seconds=0,
+        subagent_profiles=subagent_profiles or {},
     )
     if max_tool_iterations is not None:
         settings.max_tool_iterations = max_tool_iterations

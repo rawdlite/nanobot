@@ -26,6 +26,12 @@ if TYPE_CHECKING:
         enum=("create", "cancel"),
     ),
     task=StringSchema("Required for create: the task for the subagent to complete.", min_length=1),
+    profile=StringSchema(
+        "Optional configured subagent profile name for create, fixing its tool, skill, "
+        "MCP, model, and prompt scope. The configured profiles are listed in the tool "
+        "description; an unknown name is rejected.",
+        min_length=1,
+    ),
     model_preset=StringSchema(
         "Optional configured LLM model preset name for create (only when switching models). "
         "Omit by default to inherit the parent session's model. "
@@ -65,12 +71,20 @@ class SubagentTool(Tool):
 
     @property
     def description(self) -> str:
-        return (
+        base = (
             "Spawn or cancel background subtask sessions for the current session. "
             "Background tasks send a completion notification with their session_key; "
             "use read_session with that session_key to inspect the result. "
             "Partial results or iteration limits do not mean completion."
         )
+        profiles = self._service.profile_catalog()
+        if profiles:
+            listed = "; ".join(
+                f"'{name}'" + (f" ({profiles[name].description})" if profiles[name].description else "")
+                for name in sorted(profiles)
+            )
+            base += f" Set profile=<name> to fix a subagent's scope. Configured profiles: {listed}."
+        return base
 
     @property
     def concurrency_safe(self) -> bool:
@@ -82,13 +96,14 @@ class SubagentTool(Tool):
         task_id: str | None = None,
         task: str | None = None,
         model_preset: str | None = None,
+        profile: str | None = None,
         wait: bool = False,
         **kwargs: Any,
     ) -> str:
         if action == "create":
             if not task or not task.strip():
                 return ToolResult.error("Error: create requires a non-empty task")
-            return await self._create_task(task, model_preset, wait)
+            return await self._create_task(task, model_preset, profile, wait)
         if action != "cancel":
             return ToolResult.error("Error: unknown subagent action")
         if not task_id:
@@ -106,6 +121,7 @@ class SubagentTool(Tool):
         self,
         task: str,
         model_preset: str | None,
+        profile: str | None,
         wait: bool,
     ) -> str:
         request_ctx = current_request_context()
@@ -131,6 +147,7 @@ class SubagentTool(Tool):
                 origin_message_id=request_ctx.message_id,
                 workspace_scope=current_workspace_scope(),
                 model_preset=model_preset,
+                profile=profile,
                 wait=effective_wait,
                 session_policy=SessionPolicy(
                     persist=request_ctx.persist_session,

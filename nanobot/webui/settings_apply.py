@@ -24,6 +24,7 @@ READ_THROUGH = frozenset({"tools.ssrf_whitelist", "tools.webui_allow_remote_pack
 def tracked_values(config: Config) -> dict[str, object]:
     values: dict[str, object] = runtime_config_payload(config)
     values["agents.defaults.dream.model_override"] = config.agents.defaults.dream.model_override
+    values["agents.defaults.subagent_profiles"] = config.agents.defaults.subagent_profiles
     values[JINA_READER] = config.tools.web.fetch.use_jina_reader
     for key, value in config.tools.web.search.model_dump(mode="json").items():
         values["tools.web.search." + key] = sha256(value.encode()).digest() if key == "api_key" else value
